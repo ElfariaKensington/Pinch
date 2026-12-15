@@ -15,7 +15,17 @@ To restore the previous shortcut, quit Pinch and run **Restore.command**. This a
 
 ## Assign shortcuts to individual modes
 
-Open **System Settings → Keyboard → Keyboard Shortcuts → Services**. Look for the six **Pinch** entries under **General**. Enable the modes you want and double-click the shortcut field beside each one to assign an unused key combination.
+Open **System Settings → Keyboard → Keyboard Shortcuts → Services**. Under **General**, enable the **Pinch** actions you want. Double-click each shortcut field to assign an unused key combination.
+
+| Screenshot | Clipboard only | Disk only |
+|---|---|---|
+| Screen | Pinch — Copy Entire Screen to Clipboard | Pinch — Save Entire Screen to Disk |
+| Window | Pinch — Copy Selected Window to Clipboard | Pinch — Save Selected Window to Disk |
+| Region | Pinch — Copy Selected Portion to Clipboard | Pinch — Save Selected Portion to Disk |
+
+The toolbar shows **Copy** or **Save** for these shortcuts. The choice applies to the current screenshot only, even if you hold Control. **Save** uses your last selected folder or the Desktop by default. **Copy** leaves no file. Canceling or switching to recording clears the temporary choice.
+
+The three **Capture** shortcuts use your usual **Save to** setting and support holding Control to copy. The three **Record** shortcuts open the corresponding recording tools.
 
 A shortcut opens the toolbar with that mode selected. Press Return to confirm or Escape to cancel. **⇧⌘5** still toggles the toolbar. Services shortcuts depend on the foreground app supporting macOS Services.
 
@@ -39,7 +49,7 @@ HDR movies use HEVC Main 10 with BT.2020 HLG. Regular SDR uses H.264 at a target
 - Click a display or window to capture it. Drag a highlighted window to turn it into a movable region.
 - Drag inside a region to move it. Drag any edge or corner to resize. Drag outside to draw another region. Double-click inside or press Return to start.
 - Tab and Shift-Tab cycle tools. Space switches between window and region. Arrow keys move a region by one point, or ten with Shift. Escape cancels selection.
-- For stills, hold Control to copy to the clipboard or Option to invert the window shadow setting. HDR screenshots use HEIC. SDR supports HEIC, JPEG and PNG.
+- For stills, hold Option to invert the window shadow setting. With the regular Capture tools, hold Control to copy to the clipboard. HDR screenshots use HEIC. SDR supports HEIC, JPEG and PNG.
 - The recording pill in the menu bar shows elapsed time and Stop when clicked. **⇧⌘5** and **⌃⌘Esc** also stop a recording. Click the timer to cancel a countdown.
 - Click a movie thumbnail to play, trim, share or delete it. Sweep right to dismiss. Hover pauses dismissal. Right-click for file actions. Stills open in the default viewer.
 

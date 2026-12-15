@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.16</string>
+	<string>1.17</string>
 	<key>CFBundleVersion</key>
-	<string>18</string>
+	<string>19</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>26.0</string>
 	<key>LSUIElement</key>
@@ -76,6 +76,96 @@
 			<dict/>
 			<key>NSUserData</key>
 			<string>2</string>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Pinch — Copy Entire Screen to Clipboard</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>openPinchMode</string>
+			<key>NSPortName</key>
+			<string>Pinch</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSUserData</key>
+			<string>clipboard:0</string>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Pinch — Save Entire Screen to Disk</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>openPinchMode</string>
+			<key>NSPortName</key>
+			<string>Pinch</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSUserData</key>
+			<string>disk:0</string>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Pinch — Copy Selected Window to Clipboard</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>openPinchMode</string>
+			<key>NSPortName</key>
+			<string>Pinch</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSUserData</key>
+			<string>clipboard:1</string>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Pinch — Save Selected Window to Disk</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>openPinchMode</string>
+			<key>NSPortName</key>
+			<string>Pinch</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSUserData</key>
+			<string>disk:1</string>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Pinch — Copy Selected Portion to Clipboard</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>openPinchMode</string>
+			<key>NSPortName</key>
+			<string>Pinch</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSUserData</key>
+			<string>clipboard:2</string>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Pinch — Save Selected Portion to Disk</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>openPinchMode</string>
+			<key>NSPortName</key>
+			<string>Pinch</string>
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSUserData</key>
+			<string>disk:2</string>
 		</dict>
 		<dict>
 			<key>NSMenuItem</key>

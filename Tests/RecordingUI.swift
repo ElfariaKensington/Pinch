@@ -1,7 +1,57 @@
 import AVFoundation
 import AppKit
+import ScreenCaptureKit
 
 @main struct RecordingUI {
+  @MainActor static func testDestinations(_ delegate: App, window: NSWindow, directory: URL)
+    async throws
+  {
+    let board = NSPasteboard.withUniqueName()
+    delegate.screenshotPasteboard = board
+    let keys = ["kind", "folder", "thumbnail", "hdr", "format", "delay", "imageAction"]
+    let saved = keys.map { prefs.object(forKey: $0) }
+    defer {
+      for (key, value) in zip(keys, saved) { prefs.set(value, forKey: key) }
+      delegate.screenshotPasteboard = .general
+      board.releaseGlobally()
+    }
+    prefs.set(directory, forKey: "folder")
+    prefs.set(false, forKey: "thumbnail")
+    prefs.set(false, forKey: "hdr")
+    prefs.set(StillFormat.png.rawValue, forKey: "format")
+    prefs.set(0, forKey: "delay")
+    let list = try await ScreenCaptureKit.SCShareableContent.excludingDesktopWindows(
+      false, onScreenWindowsOnly: true)
+    let target = list.windows.first { $0.windowID == window.windowNumber }!
+    for copy in [true, false] {
+      let savedAction = copy ? "open" : "copy"
+      prefs.set(savedAction, forKey: "imageAction")
+      let count = board.changeCount
+      delegate.openPinchMode(board, userData: copy ? "clipboard:1" : "disk:1", error: nil)
+      delegate.selectedWindow = target
+      delegate.begin()
+      precondition(delegate.shortcutDestination == nil)
+      for _ in 0..<200 {
+        if delegate.waiting == nil && !delegate.busy { break }
+        try await Task.sleep(for: .milliseconds(25))
+      }
+      precondition(delegate.waiting == nil && !delegate.busy)
+      let files = try FileManager.default.contentsOfDirectory(
+        at: directory, includingPropertiesForKeys: nil
+      )
+      .filter { $0.pathExtension == "png" }
+      if copy {
+        precondition(
+          board.changeCount != count && NSImage(pasteboard: board) != nil && files.isEmpty)
+      } else {
+        precondition(
+          board.changeCount == count && files.count == 1 && NSImage(contentsOf: files[0]) != nil)
+      }
+      precondition(prefs.string(forKey: "imageAction") == savedAction)
+    }
+    print("Verified separate clipboard and file captures with opposite saved preferences.")
+  }
+
   @MainActor static func main() async throws {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
@@ -115,15 +165,45 @@ import AppKit
         at: panel.convertPoint(toScreen: p), belowWindowWithWindowNumber: 0)
       precondition(top == panel.windowNumber, "Pointer would hit a different window")
     }
+    let serviceInfo = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
+    let plist =
+      try PropertyListSerialization.propertyList(from: serviceInfo, format: nil) as! [String: Any]
+    let services = plist["NSServices"] as! [[String: Any]]
+    let serviceTitles = services.map { ($0["NSMenuItem"] as! [String: String])["default"]! }
+    let data = services.compactMap { $0["NSUserData"] as? String }
+    precondition(Set(serviceTitles).count == 12 && Set(data).count == 12)
+    let primary = bar.contentView!.subviews.compactMap { $0 as? ToolButton }.first { $0.role == 7 }!
+    for mode in 0...2 {
+      for destination in ["clipboard", "disk"] {
+        let id = "\(destination):\(mode)"
+        let copy = destination == "clipboard"
+        let saved = copy ? "open" : "copy"
+        prefs.set(saved, forKey: "imageAction")
+        let index = data.firstIndex(of: id)!
+        precondition(serviceTitles[index].hasSuffix(copy ? "to Clipboard" : "to Disk"))
+        delegate.openPinchMode(.general, userData: id, error: nil)
+        precondition(delegate.kind == mode && primary.text == (copy ? "Copy" : "Save"))
+        precondition(delegate.shouldCopyScreenshot(control: false) == copy)
+        precondition(delegate.shouldCopyScreenshot(control: true) == copy)
+        precondition(delegate.options().item(withTitle: "Clipboard")?.state == (copy ? .on : .off))
+        precondition(prefs.string(forKey: "imageAction") == saved)
+      }
+    }
+    delegate.openPinchMode(.general, userData: "clipboard:3", error: nil)
+    precondition(delegate.kind == 2 && delegate.shortcutDestination == .disk)
+    prefs.removeObject(forKey: "imageAction")
     for mode in Toolbar.labels.indices {
+      precondition(data.contains(String(mode)))
       delegate.openPinchMode(.general, userData: String(mode), error: nil)
       precondition(delegate.kind == mode && view.kind == mode && panel.isVisible)
+      precondition(delegate.shortcutDestination == nil)
+      precondition(delegate.shouldCopyScreenshot(control: true) == (mode < 3))
     }
     delegate.busy = true
     delegate.openPinchMode(.general, userData: "0", error: nil)
     precondition(delegate.kind == 5)
     delegate.busy = false
-    print("Verified all six service modes and busy-state protection.")
+    print("Verified all twelve Services shortcuts and busy-state protection.")
     var hoverPoints: [CGPoint] = []
     view.onHover = { hoverPoints.append($0) }
     for mode in 0...5 {
@@ -222,6 +302,7 @@ import AppKit
     window.orderBack(nil)
     try await Task.sleep(for: .milliseconds(250))
     let screen = window.screen!
+    try await testDestinations(delegate, window: window, directory: url.deletingLastPathComponent())
     let recorder = try RecordingSession(destination: url)
     guard
       try await recorder.start(

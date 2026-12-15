@@ -80,9 +80,24 @@ private final class Surface {
   private var shortcutRetry: Timer?
   var bound = false
   var stopping = false
+  enum ScreenshotDestination: String {
+    case clipboard, disk
+  }
+
+  // A Services destination lives only for the current screenshot selection.
+  var shortcutDestination: ScreenshotDestination?
+  var screenshotPasteboard = NSPasteboard.general
+
+  func shouldCopyScreenshot(control: Bool) -> Bool {
+    guard !isVideo else { return false }
+    if let shortcutDestination { return shortcutDestination == .clipboard }
+    return control || prefs.string(forKey: "imageAction") == "copy"
+  }
+
   var kind: Int {
     get { prefs.integer(forKey: "kind") }
     set {
+      if newValue >= 3 { shortcutDestination = nil }
       prefs.set(newValue, forKey: "kind")
       refresh()
     }
@@ -170,19 +185,30 @@ private final class Surface {
     _ pasteboard: NSPasteboard, userData: String?,
     error: AutoreleasingUnsafeMutablePointer<NSString?>?
   ) {
-    guard let userData, let mode = Int(userData), Toolbar.labels.indices.contains(mode) else {
-      return
+    guard let userData else { return }
+    let fields = userData.split(separator: ":", omittingEmptySubsequences: false)
+    guard let value = fields.last, let mode = Int(value), Toolbar.labels.indices.contains(mode)
+    else { return }
+    let destination: ScreenshotDestination?
+    if fields.count == 1 {
+      destination = nil
+    } else {
+      guard fields.count == 2, mode < 3,
+        let choice = ScreenshotDestination(rawValue: String(fields[0]))
+      else { return }
+      destination = choice
     }
     guard recorder == nil, waiting == nil, !busy, !stopping, NSApp.modalWindow == nil else {
       return
     }
     if let panel = barWindow, panel.isVisible, panel.isOnActiveSpace, !NSApp.isHidden {
+      shortcutDestination = destination
       kind = mode
       NSApp.activate()
       current?.panel.makeKey()
     } else {
       prefs.set(mode, forKey: "kind")
-      show()
+      show(destination: destination)
     }
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
@@ -195,8 +221,7 @@ private final class Surface {
     guard bar != nil else { return }
     let frames = NSScreen.screens.map { $0.frame }
     if frames != surfaces.map({ $0.panel.frame }) {
-      hide()
-      show()
+      show(destination: shortcutDestination)
     }
   }
   @objc private func dismissSelection(_ notification: Notification) {
@@ -253,10 +278,10 @@ private final class Surface {
       show()
     }
   }
-  func show() {
+  func show(destination: ScreenshotDestination? = nil) {
     if bar != nil { hide() }
     guard CGPreflightScreenCaptureAccess() else {
-      permission()
+      permission(destination: destination)
       return
     }
     if NSApp.isHidden { NSApp.unhideWithoutActivation() }
@@ -264,6 +289,7 @@ private final class Surface {
       let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
         ?? NSScreen.main
     else { return }
+    shortcutDestination = destination
     thumbnail.close()
     previousApp = NSWorkspace.shared.frontmostApplication
     let toolbar = Toolbar(kind: kind, hdr: hdr)
@@ -326,7 +352,8 @@ private final class Surface {
     refresh()
   }
   func refresh() {
-    bar?.update(kind, hdr)
+    let title = shortcutDestination.map { $0 == .clipboard ? "Copy" : "Save" }
+    bar?.update(kind, hdr, screenshotTitle: title)
     clearHighlight?.cancel()
     clearHighlight = nil
     for layer in surfaces { layer.view.kind = kind }
@@ -392,6 +419,7 @@ private final class Surface {
     }
   }
   func hide(restoreFocus: Bool = true) {
+    shortcutDestination = nil
     clearHighlight?.cancel()
     clearHighlight = nil
     windowListTask?.cancel()
@@ -422,12 +450,12 @@ private final class Surface {
     alert.informativeText = error.localizedDescription
     alert.runModal()
   }
-  func permission() {
+  func permission(destination: ScreenshotDestination? = nil) {
     hide()
     if CGRequestScreenCaptureAccess() {
       if CGPreflightScreenCaptureAccess() {
         prefs.set(true, forKey: "screenAccessAtLaunch")
-        show()
+        show(destination: destination)
       } else {
         alert(Problem("Reopen Pinch to finish enabling screen access."))
       }
@@ -454,7 +482,7 @@ private final class Surface {
   func begin() {
     guard !busy, let layer = current else { return }
     guard CGPreflightScreenCaptureAccess() else {
-      permission()
+      permission(destination: shortcutDestination)
       return
     }
     if kind % 3 == 1 && selectedWindow == nil {
@@ -474,9 +502,7 @@ private final class Surface {
         x: rect.minX, y: layer.view.bounds.height - rect.maxY, width: rect.width,
         height: rect.height) : nil
     let windowID = kind % 3 == 1 ? selectedWindow?.windowID : nil
-    let copy =
-      !isVideo
-      && (NSEvent.modifierFlags.contains(.control) || prefs.string(forKey: command) == "copy")
+    let copy = shouldCopyScreenshot(control: NSEvent.modifierFlags.contains(.control))
     let shadow = prefs.bool(forKey: "shadow") != NSEvent.modifierFlags.contains(.option)
     hide()
     let delay = prefs.integer(forKey: "delay")
@@ -533,8 +559,10 @@ private final class Surface {
           let image = try await target.image(
             pointer: prefs.bool(forKey: "pointer"), hdr: hdr, shadow: shadow)
           if copy {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.writeObjects([NSImage(cgImage: image, size: .zero)])
+            screenshotPasteboard.clearContents()
+            guard screenshotPasteboard.writeObjects([NSImage(cgImage: image, size: .zero)]) else {
+              throw Problem("Could not copy the screenshot to the clipboard.")
+            }
           } else {
             let format = self.format
             let hdr = self.hdr

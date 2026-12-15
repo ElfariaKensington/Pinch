@@ -6,7 +6,18 @@ extension App {
     let menu = NSMenu()
     let fm = FileManager.default
     let actionKey = command
-    let action = prefs.string(forKey: actionKey)
+    let savedAction = prefs.string(forKey: actionKey)
+    let action: String?
+    switch shortcutDestination {
+    case .clipboard: action = "copy"
+    case .disk: action = savedAction == "open" ? "open" : nil
+    case nil: action = savedAction
+    }
+    func selectAction(_ value: String?) {
+      shortcutDestination = nil
+      prefs.set(value, forKey: actionKey)
+      refresh()
+    }
     menu.group("Save to")
     var custom = true
     for (name, dir) in [
@@ -19,14 +30,15 @@ extension App {
       if matches { custom = false }
       menu.add(name, matches && action == nil) {
         prefs.set(url, forKey: "folder")
-        prefs.removeObject(forKey: actionKey)
+        selectAction(nil)
       }
     }
     if custom {
-      menu.add(folder.lastPathComponent, action == nil) { prefs.removeObject(forKey: actionKey) }
+      menu.add(folder.lastPathComponent, action == nil) { selectAction(nil) }
     }
-    if !isVideo { menu.add("Clipboard", action == "copy") { prefs.set("copy", forKey: actionKey) } }
+    if !isVideo { menu.add("Clipboard", action == "copy") { selectAction("copy") } }
     menu.add("Other Location…") {
+      let previous = self.shortcutDestination
       self.hide()
       let panel = NSOpenPanel()
       panel.directoryURL = self.folder
@@ -38,8 +50,10 @@ extension App {
       if panel.runModal() == .OK, let url = panel.url {
         prefs.set(url, forKey: "folder")
         prefs.removeObject(forKey: actionKey)
+        self.show()
+      } else {
+        self.show(destination: previous)
       }
-      self.show()
     }
     menu.group("Timer")
     for n in [0, 5, 10] {
@@ -109,9 +123,9 @@ extension App {
     if kind == 1 { menu.toggle("Include Window Shadow", "shadow") }
     menu.add("Open After Saving", action == "open") {
       if action == "open" {
-        prefs.removeObject(forKey: actionKey)
+        selectAction(nil)
       } else {
-        prefs.set("open", forKey: actionKey)
+        selectAction("open")
       }
     }
     return menu

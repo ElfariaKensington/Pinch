@@ -14,9 +14,10 @@ case "${1:-}" in
     exit 0
     ;;
   ui)
+    info="$PWD/Info.plist"
     xcrun swiftc "${flags[@]}" Sources/{App,CaptureEngine,CaptureTypes,Controls,SelectionLens,Media,MovieEditor,Options,RecordingPill,RecordingSession,Selection,SelectionOutline,Thumbnail,Toolbar}.swift Tests/RecordingUI.swift -o "$tmp/RecordingUI"
     cd "$tmp"
-    ./RecordingUI "$tmp/recording.mp4"
+    ./RecordingUI "$tmp/recording.mp4" "$info"
     ;;
   live)
     xcrun swiftc "${flags[@]}" Sources/{Media,CaptureEngine,CaptureTypes,RecordingSession,Toolbar}.swift Tests/Live.swift -o "$tmp/Live"
