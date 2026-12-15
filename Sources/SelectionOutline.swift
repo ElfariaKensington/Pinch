@@ -9,12 +9,13 @@ import QuartzCore
   private let shade = CAShapeLayer()
   private let rim = CALayer()
   private let shimmer = CALayer()
-  let glass = EdgeGlass()
+  let glass = SelectionLens()
   private var lastKey = -1
   private static var textures: [Int: CGImage] = [:]
 
-  static func radius(_ rect: CGRect) -> CGFloat {
-    min(20, floor(min(rect.width, rect.height) / 4))
+  nonisolated static let maxRadius: CGFloat = 20
+  nonisolated static func radius(_ rect: CGRect) -> CGFloat {
+    min(maxRadius, floor(min(rect.width, rect.height) / 4))
   }
 
   init(in host: CALayer) {
@@ -33,32 +34,23 @@ import QuartzCore
       host.addSublayer(layer)
     }
     shimmer.opacity = 0
-
-  }
-
-  // The presentation layer is the visible position even if another window was
-  // targeted mid-flight. The model always holds the exact capture bounds.
-  private func transition(_ layer: CALayer, key: String, duration: CFTimeInterval) {
-    guard duration > 0 else {
-      layer.removeAnimation(forKey: key)
-      return
-    }
-    let motion = CABasicAnimation(keyPath: key)
-    motion.fromValue = (layer.presentation() ?? layer).value(forKey: key)
-    motion.duration = duration
-    motion.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.8, 0.24, 1)
-    layer.add(motion, forKey: key)
   }
 
   func update(
     _ rect: CGRect, in bounds: CGRect, dim: Bool,
     extended: Bool, duration: CFTimeInterval
   ) {
+    let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    let time = reduce || rim.isHidden || rim.contents == nil ? 0 : duration
+    glass.place(in: bounds, rect: rect, duration: time) { [weak self] visible in
+      self?.paint(visible, in: bounds, dim: dim, extended: extended, reduce: reduce)
+    }
+  }
+
+  private func paint(_ rect: CGRect, in bounds: CGRect, dim: Bool, extended: Bool, reduce: Bool) {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     defer { CATransaction.commit() }
-    let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    let time = reduce || rect.isEmpty || rim.isHidden || rim.contents == nil ? 0 : duration
     let path = CGMutablePath()
     path.addRect(bounds)
     if !rect.isEmpty {
@@ -67,15 +59,10 @@ import QuartzCore
     }
     shade.frame = bounds
     shade.isHidden = !dim
-    transition(shade, key: "path", duration: time)
     shade.path = path
-    for layer in [rim, shimmer] {
-      transition(layer, key: "position", duration: time)
-      transition(layer, key: "bounds", duration: time)
-    }
     rim.isHidden = rect.isEmpty
     let animate =
-      !rect.isEmpty && Self.radius(rect) == 20
+      !rect.isEmpty && Self.radius(rect) == Self.maxRadius
       && !reduce
     shimmer.isHidden = !animate
     if !animate {
@@ -90,8 +77,6 @@ import QuartzCore
       wash.repeatCount = .infinity
       shimmer.add(wash, forKey: "wash")
     }
-    glass.place(
-      in: bounds, rect: rect, radius: rect.isEmpty ? 0 : Self.radius(rect), duration: time)
     guard !rect.isEmpty else { return }
     let r = Self.radius(rect)
     let key = Int(r) * 4 + (extended ? 1 : 0) + (animate ? 2 : 0)

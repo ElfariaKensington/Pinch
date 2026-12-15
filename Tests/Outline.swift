@@ -2,7 +2,123 @@ import AppKit
 import ScreenCaptureKit
 
 @main struct Test {
+  // Use synthetic pixels so edge order and orientation are deterministic on
+  // both standard and Retina displays, regardless of the desktop behind Pinch.
+  static func checkGlass(scale: CGFloat) async throws {
+    let canvas = CGRect(x: 0, y: 0, width: 320, height: 240)
+    let size = CGSize(width: canvas.width * scale, height: canvas.height * scale)
+    let renderer = try LensRenderer(size: size, scale: scale)!
+    var input: CVPixelBuffer?
+    let attributes: [CFString: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+      kCVPixelBufferMetalCompatibilityKey: true,
+    ]
+    let status = CVPixelBufferCreate(
+      nil, Int(size.width), Int(size.height),
+      kCVPixelFormatType_32BGRA, attributes as CFDictionary, &input)
+    precondition(status == kCVReturnSuccess)
+    let source = input!
+    CVPixelBufferLockBaseAddress(source, [])
+    for y in 0..<Int(size.height) {
+      let row = CVPixelBufferGetBaseAddress(source)!.advanced(
+        by: y * CVPixelBufferGetBytesPerRow(source)
+      )
+      .assumingMemoryBound(to: UInt32.self)
+      for x in 0..<Int(size.width) {
+        if y < Int(80 * scale) {
+          row[x] = 0xffff_0000
+        } else if y >= Int(150 * scale) {
+          row[x] = 0xff00_00ff
+        } else {
+          row[x] = x < Int(size.width / 2) ? 0xff00_ff00 : 0xffff_ff00
+        }
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(source, [])
+    for box in [
+      CGRect(x: 20, y: 30, width: 269, height: 191),
+      CGRect(x: 0, y: 0, width: 16, height: 17), canvas,
+    ] {
+      let layout = LensLayout(box, in: canvas, scale: scale)
+      precondition(layout.rect == box)
+      let result = await withCheckedContinuation { continuation in
+        renderer.render(.init(pixels: source), layout: layout) {
+          continuation.resume(returning: $0)
+        }
+      }
+      let atlas = result!.pixels
+      CVPixelBufferLockBaseAddress(atlas, .readOnly)
+      defer { CVPixelBufferUnlockBaseAddress(atlas, .readOnly) }
+      let depth = Int(layout.depth)
+      let expected: [UInt32] = [0xff0000, 0x0000ff, 0x00ff00, 0xffff00]
+      for (i, strip) in layout.strips.enumerated() {
+        let x = Int(i < 2 ? strip.midX : strip.height / 2)
+        func pixel(_ y: Int) -> UInt32 {
+          let offset = (depth * i + y) * CVPixelBufferGetBytesPerRow(atlas) + x * 4
+          return CVPixelBufferGetBaseAddress(atlas)!.load(fromByteOffset: offset, as: UInt32.self)
+        }
+        let edge = pixel(i.isMultiple(of: 2) ? 0 : depth - 1)
+        let inside = pixel(i.isMultiple(of: 2) ? depth - 1 : 0)
+        precondition(edge >> 24 == 255 && inside >> 24 < 50)
+        if box.width > 16 {
+          precondition(edge & 0x0080_8080 == expected[i] & 0x0080_8080)
+        }
+      }
+    }
+    // Slide every edge over one high-contrast boundary. A reversed sample
+    // path duplicates the boundary, just as it duplicates strokes of text.
+    CVPixelBufferLockBaseAddress(source, [])
+    let inset = Int(48 * scale)
+    for y in 0..<Int(size.height) {
+      let row = CVPixelBufferGetBaseAddress(source)!.advanced(
+        by: y * CVPixelBufferGetBytesPerRow(source)
+      ).assumingMemoryBound(to: UInt32.self)
+      for x in 0..<Int(size.width) {
+        let distance = min(x, y, Int(size.width) - 1 - x, Int(size.height) - 1 - y)
+        row[x] = distance < inset ? 0xff00_0000 : 0xffff_ffff
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(source, [])
+    var reversals = 0
+    for offset in 0...44 {
+      let margin = CGFloat(48 - offset)
+      let box = canvas.insetBy(dx: margin, dy: margin)
+      let layout = LensLayout(box, in: canvas, scale: scale)
+      let result = await withCheckedContinuation { continuation in
+        renderer.render(.init(pixels: source), layout: layout) {
+          continuation.resume(returning: $0)
+        }
+      }
+      let atlas = result!.pixels
+      CVPixelBufferLockBaseAddress(atlas, .readOnly)
+      defer { CVPixelBufferUnlockBaseAddress(atlas, .readOnly) }
+      let depth = Int(layout.depth)
+      for (i, strip) in layout.strips.enumerated() {
+        let x = Int(i < 2 ? strip.midX : strip.height / 2)
+        var previous = 0
+        for step in 0...depth {
+          let background = step < Int(CGFloat(offset) * scale) ? 0 : 242
+          var brightness = background
+          if step < depth {
+            let y = i * depth + (i.isMultiple(of: 2) ? step : depth - 1 - step)
+            let index = y * CVPixelBufferGetBytesPerRow(atlas) + x * 4
+            let pixel = CVPixelBufferGetBaseAddress(atlas)!.load(
+              fromByteOffset: index, as: UInt32.self)
+            brightness = Int(pixel >> 8 & 255) + background * (255 - Int(pixel >> 24)) / 255
+          }
+          if previous > 127 && brightness <= 127 { reversals += 1 }
+          previous = brightness
+        }
+      }
+    }
+    print("Reversed boundaries at scale", scale, reversals)
+    precondition(reversals == 0)
+    print("Verified Metal edge orientation and alpha at scale", scale)
+  }
+
   @MainActor static func main() async throws {
+    try await checkGlass(scale: 1)
+    try await checkGlass(scale: 2)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let rect = CGRect(x: 0, y: 0, width: 560, height: 360)
@@ -25,6 +141,13 @@ import ScreenCaptureKit
     view.kind = 5
     view.selection = NSRect(x: 60, y: 52, width: 440, height: 256)
     precondition(view.layer!.sublayers!.allSatisfy { $0.cornerRadius != 3.25 })
+    precondition(SelectionOutline.radius(view.selection) == 20)
+    let edge = view.layer!.sublayers!.first(where: { $0.contentsCenter.width < 1 })!
+    if (window.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1 {
+      precondition(edge.contentsHeadroom == 7)
+    }
+    let dimmer = view.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }.first!
+    precondition(dimmer.fillColor?.alpha == 0.5)
     window.orderBack(nil)
     try await Task.sleep(for: .milliseconds(450))
     let stock = try await SCShareableContent.excludingDesktopWindows(
@@ -87,18 +210,26 @@ import ScreenCaptureKit
     let shade = view.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }.first!
     view.hovered = CGRect(x: 240, y: 80, width: 300, height: 140)
     if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-      precondition(shade.animation(forKey: "path") != nil)
-      precondition(rim.animation(forKey: "bounds") != nil)
-      try await Task.sleep(for: .milliseconds(48))
-      let x = rim.presentation()!.position.x
+      func checkAlignment() {
+        let box = view.glass!.layer.frame
+        let pad = SelectionOutline.padding
+        precondition(rim.frame == box.insetBy(dx: -pad, dy: -pad))
+        precondition(!shade.path!.contains(CGPoint(x: box.midX, y: box.midY), using: .evenOdd))
+        precondition(shade.path!.contains(CGPoint(x: box.minX - 1, y: box.midY), using: .evenOdd))
+      }
+      try await Task.sleep(for: .milliseconds(55))
+      checkAlignment()
+      let x = rim.position.x
       print("Window transition", 90, x, 390)
       precondition(x > 90 && x < 390)
       view.hovered = CGRect(x: 100, y: 50, width: 200, height: 180)
-      let motion = rim.animation(forKey: "position") as! CABasicAnimation
-      let start = (motion.fromValue as! NSValue).pointValue.x
-      precondition(start >= x && start < 390)
-      try await Task.sleep(for: .milliseconds(240))
-      precondition(abs(rim.presentation()!.position.x - 200) < 0.1)
+      precondition(rim.position.x == x)
+      try await Task.sleep(for: .milliseconds(55))
+      checkAlignment()
+      precondition(abs(rim.position.x - 200) <= abs(x - 200))
+      try await Task.sleep(for: .milliseconds(200))
+      checkAlignment()
+      precondition(view.glass!.layer.frame == view.hovered)
     }
     view.kind = 5
     view.selection = NSRect(x: 20, y: 25, width: 24, height: 18)

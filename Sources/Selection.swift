@@ -2,11 +2,18 @@ import AppKit
 
 final class SelectionView: NSView {
   private var outline: SelectionOutline?
-  var glass: EdgeGlass? { outline?.glass }
+  var glass: SelectionLens? { outline?.glass }
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
     wantsLayer = true
-    if let layer { outline = SelectionOutline(in: layer) }
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(displayOptionsChanged),
+      name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
+    if let layer {
+      badge.isHidden = true
+      layer.addSublayer(badge)
+      outline = SelectionOutline(in: layer)
+    }
   }
   required init?(coder: NSCoder) { fatalError() }
 
@@ -22,6 +29,7 @@ final class SelectionView: NSView {
       gesture = nil
       pendingChoice = false
       isDragging = false
+      updateBadge()
       refreshOutline(duration: 0.18)
       if let window {
         updateCursor(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
@@ -39,6 +47,7 @@ final class SelectionView: NSView {
   var onDetach: (() -> Void)?
   var onChoose: (() -> Void)?
   var onChange: ((CGRect) -> Void)?
+  var onCommit: ((CGRect) -> Void)?
 
   private enum Handle {
     case bottomLeft, bottom, bottomRight, right, topRight, top, topLeft, left
@@ -103,7 +112,12 @@ final class SelectionView: NSView {
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    guard window != nil else { glass?.stop(); return }
     refreshOutline()
+  }
+
+  @objc private func displayOptionsChanged() {
+    if window != nil { refreshOutline() }
   }
 
   private func refreshOutline(duration: CFTimeInterval = 0) {
@@ -115,10 +129,12 @@ final class SelectionView: NSView {
       duration: duration)
   }
 
-  override func draw(_ dirtyRect: NSRect) {
-    NSGraphicsContext.current?.cgContext.clear(dirtyRect)
-    if isRegion && isDragging { drawSize() }
-  }
+  private let badge = CALayer()
+  private var label = "" as NSString
+  private let attributes: [NSAttributedString.Key: Any] = [
+    .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+    .foregroundColor: NSColor.white,
+  ]
 
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
@@ -223,7 +239,7 @@ final class SelectionView: NSView {
     case .resize(let handle):
       setUserSelection(resized(gesture.original, from: handle, dx: dx, dy: dy))
     }
-    needsDisplay = true
+    updateBadge()
   }
 
   override func mouseUp(with event: NSEvent) {
@@ -231,8 +247,9 @@ final class SelectionView: NSView {
     let choose = pendingChoice && !isDragging && bounds.contains(point)
     pendingChoice = false
     gesture = nil
+    if isDragging { onCommit?(selection) }
     isDragging = false
-    needsDisplay = true
+    updateBadge()
     updateCursor(at: point)
     if choose { onChoose?() }
   }
@@ -249,6 +266,7 @@ final class SelectionView: NSView {
     guard rect != selection else { return }
     selection = rect
     onChange?(rect)
+    if !isDragging { onCommit?(rect) }
   }
 
   private func localPoint(for event: NSEvent) -> CGPoint {
@@ -322,22 +340,43 @@ final class SelectionView: NSView {
     }
   }
 
-  private func drawSize() {
-    let label = "\(Int(selection.width.rounded())) × \(Int(selection.height.rounded()))" as NSString
-    let attributes: [NSAttributedString.Key: Any] = [
-      .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
-      .foregroundColor: NSColor.white,
-    ]
-    let size = label.size(withAttributes: attributes)
-    let width = size.width + 14
-    let height = size.height + 7
+  // A move only changes a small layer's position. Rasterize the size readout
+  // again when its text or backing scale changes, never the full-screen view.
+  private func updateBadge() {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
+    badge.isHidden = !isRegion || !isDragging
+    guard !badge.isHidden else { return }
+    let text = "\(Int(selection.width.rounded())) × \(Int(selection.height.rounded()))" as NSString
+    let scale = window?.backingScaleFactor ?? 2
+    if text != label || badge.contentsScale != scale {
+      label = text
+      let size = label.size(withAttributes: attributes)
+      let rect = CGRect(x: 0, y: 0, width: size.width + 14, height: size.height + 7)
+      let pixels = convertToBacking(rect).integral.size
+      guard
+        let context = CGContext(
+          data: nil, width: Int(pixels.width), height: Int(pixels.height),
+          bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+      else { return }
+      context.scaleBy(x: scale, y: scale)
+      NSGraphicsContext.saveGraphicsState()
+      NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+      NSColor.black.withAlphaComponent(0.76).setFill()
+      NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
+      label.draw(at: CGPoint(x: 7, y: 3.5), withAttributes: attributes)
+      NSGraphicsContext.restoreGraphicsState()
+      badge.contentsScale = scale
+      badge.contents = context.makeImage()
+      badge.bounds = CGRect(x: 0, y: 0, width: pixels.width / scale, height: pixels.height / scale)
+    }
+    let width = badge.bounds.width
+    let height = badge.bounds.height
     let x = min(max(bounds.minX + 4, selection.midX - width / 2), bounds.maxX - width - 4)
     let below = selection.minY - height - 9
     let y = below >= bounds.minY + 4 ? below : min(bounds.maxY - height - 4, selection.minY + 9)
-    let background = NSBezierPath(
-      roundedRect: CGRect(x: x, y: y, width: width, height: height), xRadius: 5, yRadius: 5)
-    NSColor.black.withAlphaComponent(0.76).setFill()
-    background.fill()
-    label.draw(at: CGPoint(x: x + 7, y: y + 3.5), withAttributes: attributes)
+    badge.frame.origin = CGPoint(x: (x * scale).rounded() / scale, y: (y * scale).rounded() / scale)
   }
 }

@@ -121,6 +121,7 @@ private final class Surface {
       guard let self else { return }
       if id == 2 { self.stop() } else { self.toggle() }
     }
+    NSApp.servicesProvider = self
     bindShortcut()
     prefs.set(CGPreflightScreenCaptureAccess(), forKey: "screenAccessAtLaunch")
     prefs.synchronize()
@@ -157,7 +158,32 @@ private final class Surface {
       }
       return nil
     }
-    if !CommandLine.arguments.contains("--background") { toggle() }
+    let normalLaunch =
+      notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? true
+    if normalLaunch && !CommandLine.arguments.contains("--background") { toggle() }
+  }
+
+  // No pasteboard input is required. Each Services entry opens its own mode
+  // without committing a capture, stopping a recording, or skipping a timer.
+  @objc(openPinchMode:userData:error:)
+  func openPinchMode(
+    _ pasteboard: NSPasteboard, userData: String?,
+    error: AutoreleasingUnsafeMutablePointer<NSString?>?
+  ) {
+    guard let userData, let mode = Int(userData), Toolbar.labels.indices.contains(mode) else {
+      return
+    }
+    guard recorder == nil, waiting == nil, !busy, !stopping, NSApp.modalWindow == nil else {
+      return
+    }
+    if let panel = barWindow, panel.isVisible, panel.isOnActiveSpace, !NSApp.isHidden {
+      kind = mode
+      NSApp.activate()
+      current?.panel.makeKey()
+    } else {
+      prefs.set(mode, forKey: "kind")
+      show()
+    }
   }
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
@@ -258,9 +284,9 @@ private final class Surface {
       } else {
         view.selection = bounds.insetBy(dx: bounds.width * 0.20, dy: bounds.height * 0.21).integral
       }
-      view.onChange = { [weak self, weak layer] rect in
-        guard let self, let layer else { return }
-        self.current = layer
+      view.onChange = { [weak self, weak layer] _ in self?.current = layer }
+      view.onCommit = { [weak layer] rect in
+        guard let layer else { return }
         if prefs.bool(forKey: "remember"), rect.width >= 16, rect.height >= 16 {
           prefs.set(NSStringFromRect(rect), forKey: "region.\(layer.screen.displayID)")
         }

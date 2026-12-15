@@ -13,6 +13,12 @@ Builds are ad hoc signed and have no Apple notarization. macOS may block a downl
 
 To restore the previous shortcut, quit Pinch and run **Restore.command**. This also removes the login job. You can then delete the installed app. To revoke screen access, use System Settings.
 
+## Assign shortcuts to individual modes
+
+Open **System Settings → Keyboard → Keyboard Shortcuts → Services**. Look for the six **Pinch** entries under **General**. Enable the modes you want and double-click the shortcut field beside each one to assign an unused key combination.
+
+A shortcut opens the toolbar with that mode selected. Press Return to confirm or Escape to cancel. **⇧⌘5** still toggles the toolbar. Services shortcuts depend on the foreground app supporting macOS Services.
+
 ## Choose a recording mode
 
 Select one of the three recording tools and open **Options**.
@@ -40,6 +46,8 @@ HDR movies use HEVC Main 10 with BT.2020 HLG. Regular SDR uses H.264 at a target
 ### Live outline and privacy
 
 The screen stays live during selection. Pinch intercepts pointer input on each display. The rounded outline, colored HDR glow and refracted edges are only part of the selector. Capture uses the rectangular bounds of a single display, window or region.
+
+A narrow glass bevel bends the live desktop along the inside of the HDR outline. Pinch draws all four edges from the same frame and moves them together with the outline and shading. The center stays transparent, even during a resize.
 
 While the outline is visible, a temporary ScreenCaptureKit display stream supplies the glass effect. It excludes Pinch and audio, renders the inner border with Metal, and stops when selection closes. macOS can show its capture indicator during selection. Pinch keeps the preview in memory and saves no preview frames. **Reduce Transparency** disables the glass effect. **Reduce Motion** disables transitions.
 

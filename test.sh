@@ -8,13 +8,13 @@ flags=(-O -whole-module-optimization -swift-version 5 -target arm64-apple-macos2
 xcrun swiftc "${flags[@]}" -typecheck Sources/*.swift
 case "${1:-}" in
   outline)
-    xcrun swiftc "${flags[@]}" Sources/{Selection,SelectionOutline,EdgeGlass}.swift Sources/Media.swift Tests/Outline.swift -o "$tmp/Outline"
+    xcrun swiftc "${flags[@]}" Sources/{Selection,SelectionOutline,SelectionLens}.swift Sources/Media.swift Tests/Outline.swift -o "$tmp/Outline"
     cd "$tmp"
     ./Outline
     exit 0
     ;;
   ui)
-    xcrun swiftc "${flags[@]}" Sources/{App,CaptureEngine,CaptureTypes,Controls,EdgeGlass,Media,MovieEditor,Options,RecordingPill,RecordingSession,Selection,SelectionOutline,Thumbnail,Toolbar}.swift Tests/RecordingUI.swift -o "$tmp/RecordingUI"
+    xcrun swiftc "${flags[@]}" Sources/{App,CaptureEngine,CaptureTypes,Controls,SelectionLens,Media,MovieEditor,Options,RecordingPill,RecordingSession,Selection,SelectionOutline,Thumbnail,Toolbar}.swift Tests/RecordingUI.swift -o "$tmp/RecordingUI"
     cd "$tmp"
     ./RecordingUI "$tmp/recording.mp4"
     ;;

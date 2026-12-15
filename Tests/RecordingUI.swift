@@ -43,7 +43,63 @@ import AppKit
         try await Task.sleep(for: .milliseconds(25))
       }
       precondition(view.glass?.layer.isHidden == false)
-      print("Live refraction started.")
+      let border = view.glass!.layer
+      let strips = border.sublayers ?? []
+      precondition(strips.count == 4 && strips.allSatisfy { $0.contents != nil })
+      let atlas = strips[0].contents as AnyObject
+      precondition(strips.allSatisfy { ($0.contents as AnyObject) === atlas })
+      let center = CGPoint(x: border.bounds.midX, y: border.bounds.midY)
+      for (index, strip) in strips.enumerated() {
+        precondition(!strip.frame.contains(center))
+        precondition(
+          abs(strip.contentsRect.maxY - (1 - CGFloat(index) * strip.contentsRect.height)) < 0.0001)
+        for other in strips.dropFirst(index + 1) {
+          precondition(strip.frame.intersection(other.frame).isEmpty)
+        }
+      }
+      print("Verified four synchronized edge crops and an unobstructed center.")
+      let initial = view.selection
+      let rim = view.layer!.sublayers!.first(where: { $0.contentsCenter.width < 1 })!
+      for step in 0..<12 {
+        view.selection = CGRect(x: 10 + step, y: 20, width: 170 + step * 7, height: 160 - step)
+        try await Task.sleep(for: .milliseconds(12))
+        let pad = SelectionOutline.padding
+        precondition(rim.frame == border.frame.insetBy(dx: -pad, dy: -pad))
+      }
+      view.selection = CGRect(x: 0, y: 0, width: 16, height: 17)
+      try await Task.sleep(for: .milliseconds(260))
+      precondition(!border.isHidden && border.frame == view.selection)
+      precondition(strips.allSatisfy { !$0.frame.contains(CGPoint(x: 8, y: 8)) })
+      view.selection = initial
+      try await Task.sleep(for: .milliseconds(230))
+      precondition(border.frame == initial)
+      // Drag out and back across the same text-sized distance as one gesture.
+      let anchor = CGPoint(x: initial.midX, y: initial.midY)
+      let direction: CGFloat = initial.maxX + 40 <= view.bounds.maxX ? 1 : -1
+      func send(_ type: NSEvent.EventType, _ offset: CGFloat) {
+        let point = CGPoint(x: anchor.x + direction * offset, y: anchor.y)
+        panel.sendEvent(
+          NSEvent.mouseEvent(
+            with: type, location: view.convert(point, to: nil), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+            context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!)
+      }
+      send(.leftMouseDown, 0)
+      var positions = Set<CGFloat>()
+      for step in 0...80 {
+        send(.leftMouseDragged, CGFloat(40 - abs(step - 40)))
+        try await Task.sleep(for: .milliseconds(8))
+        precondition(!border.isHidden && strips.allSatisfy { $0.contents != nil })
+        let pad = SelectionOutline.padding
+        precondition(rim.frame == border.frame.insetBy(dx: -pad, dy: -pad))
+        positions.insert(border.frame.minX)
+      }
+      send(.leftMouseUp, 0)
+      try await Task.sleep(for: .milliseconds(100))
+      precondition(positions.count > 5 && border.frame == initial && !border.isHidden)
+      print(
+        "Verified uninterrupted live drag at", positions.count,
+        "positions, resizes and minimum size.")
     }
     precondition(!panel.ignoresMouseEvents && !panel.isMovable)
     precondition(
@@ -59,6 +115,15 @@ import AppKit
         at: panel.convertPoint(toScreen: p), belowWindowWithWindowNumber: 0)
       precondition(top == panel.windowNumber, "Pointer would hit a different window")
     }
+    for mode in Toolbar.labels.indices {
+      delegate.openPinchMode(.general, userData: String(mode), error: nil)
+      precondition(delegate.kind == mode && view.kind == mode && panel.isVisible)
+    }
+    delegate.busy = true
+    delegate.openPinchMode(.general, userData: "0", error: nil)
+    precondition(delegate.kind == 5)
+    delegate.busy = false
+    print("Verified all six service modes and busy-state protection.")
     var hoverPoints: [CGPoint] = []
     view.onHover = { hoverPoints.append($0) }
     for mode in 0...5 {
@@ -72,6 +137,8 @@ import AppKit
     }
     precondition(hoverPoints.count == 6)
     print("Verified live surface, foreground input and pointer routing in all six modes.")
+    var commits = [CGRect]()
+    view.onCommit = { commits.append($0) }
     var choices = 0
     view.onChoose = { choices += 1 }
     // Local test events only. Exercise the same window dispatch as a real drag.
@@ -91,7 +158,17 @@ import AppKit
     for mode in [5, 2] {
       delegate.kind = mode
       view.selection = original
+      commits.removeAll()
       drag(200, 200, 80, 30)
+      precondition(commits == [view.selection])
+      let glass = view.glass!.layer
+      if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+        for _ in 0..<40 {
+          if glass.frame == view.selection { break }
+          try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(glass.frame == view.selection)
+      }
       precondition(view.selection == original.offsetBy(dx: 80, dy: 30))
       drag(220, 200, -80, -30, clicks: 2)
       precondition(view.selection == original && choices == 0)
@@ -125,8 +202,10 @@ import AppKit
     print("Verified region move, resize, redraw, bounds, double-click drag and window detachment.")
     delegate.kind = 3
     delegate.hide()
+    try await Task.sleep(for: .milliseconds(100))
     precondition(!panel.isVisible)
     precondition(view.glass?.layer.isHidden == true)
+    precondition(view.glass?.layer.sublayers?.allSatisfy { $0.contents == nil } == true)
     let url = URL(fileURLWithPath: CommandLine.arguments[1])
     guard !FileManager.default.fileExists(atPath: url.path) else {
       throw Problem("Test file exists.")
