@@ -6,7 +6,8 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 folder="$stage/Pinch"
 mkdir -p "$folder" dist
-./build.sh "$folder/Pinch.app"
+# Keep local development certificates out of distributable archives.
+PINCH_SIGN_IDENTITY=- ./build.sh "$folder/Pinch.app"
 xcrun swiftc -O -target arm64-apple-macos26.0 Shortcut.swift -o "$folder/PinchShortcut"
 codesign --force --sign - --identifier local.pinch.shortcut "$folder/PinchShortcut"
 codesign --verify --strict "$folder/PinchShortcut"

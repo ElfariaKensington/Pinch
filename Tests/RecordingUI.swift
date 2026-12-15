@@ -1,11 +1,61 @@
 import AVFoundation
 import AppKit
+import Carbon.HIToolbox
 import ScreenCaptureKit
 
 @main struct RecordingUI {
-  @MainActor static func testDestinations(_ delegate: App, window: NSWindow, directory: URL)
-    async throws
-  {
+  // Run as a different process so the live picker must find these windows
+  // underneath Pinch's input panel. The uppermost pane ignores mouse events.
+  @MainActor static func windowFixture() async throws {
+    let frame = NSScreen.screens[0].frame
+    let box = CGRect(x: frame.midX - 210, y: frame.midY - 140, width: 340, height: 240)
+    func pane(_ rect: CGRect, _ color: NSColor) -> NSWindow {
+      let window = NSWindow(
+        contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+      window.backgroundColor = color
+      window.level = .floating
+      window.orderFrontRegardless()
+      return window
+    }
+    let rear = pane(box, .systemIndigo)
+    let front = pane(box.offsetBy(dx: 120, dy: 60), .systemOrange)
+    let clear = pane(box.union(front.frame), .clear)
+    clear.isOpaque = false
+    clear.alphaValue = 0.2
+    clear.ignoresMouseEvents = true
+    defer { for window in [clear, front, rear] { window.orderOut(nil) } }
+    try await Task.sleep(for: .seconds(30))
+  }
+
+  @MainActor static func testDestinations(_ delegate: App, directory: URL) async throws {
+    let fixture = Process()
+    fixture.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    fixture.arguments = ["--window-fixture"]
+    try fixture.run()
+    defer { if fixture.isRunning { fixture.terminate() } }
+    var targets: [SCWindow] = []
+    for _ in 0..<40 {
+      try await Task.sleep(for: .milliseconds(50))
+      let list = try await ScreenCaptureKit.SCShareableContent.excludingDesktopWindows(
+        false, onScreenWindowsOnly: true)
+      targets = list.windows.filter {
+        $0.owningApplication?.processID == fixture.processIdentifier && $0.frame.width == 340
+      }.sorted { $0.frame.minX < $1.frame.minX }
+      if targets.count == 2 { break }
+    }
+    guard targets.count == 2 else { throw Problem("Test windows did not appear") }
+    let rear = targets[0]
+    let front = targets[1]
+    let top = NSScreen.screens[0].frame.maxY
+    let overlap = CGPoint(x: front.frame.minX + 45, y: top - front.frame.midY)
+    let exposed = CGPoint(x: rear.frame.minX + 45, y: top - rear.frame.midY)
+    func send(_ type: NSEvent.EventType, _ point: CGPoint, to panel: SelectionPanel) {
+      let event = NSEvent.mouseEvent(
+        with: type, location: panel.convertPoint(fromScreen: point), modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+      panel.sendEvent(event)
+    }
     let board = NSPasteboard.withUniqueName()
     delegate.screenshotPasteboard = board
     let keys = ["kind", "folder", "thumbnail", "hdr", "format", "delay", "imageAction"]
@@ -20,16 +70,40 @@ import ScreenCaptureKit
     prefs.set(false, forKey: "hdr")
     prefs.set(StillFormat.png.rawValue, forKey: "format")
     prefs.set(0, forKey: "delay")
-    let list = try await ScreenCaptureKit.SCShareableContent.excludingDesktopWindows(
-      false, onScreenWindowsOnly: true)
-    let target = list.windows.first { $0.windowID == window.windowNumber }!
     for copy in [true, false] {
       let savedAction = copy ? "open" : "copy"
       prefs.set(savedAction, forKey: "imageAction")
       let count = board.changeCount
       delegate.openPinchMode(board, userData: copy ? "clipboard:1" : "disk:1", error: nil)
-      delegate.selectedWindow = target
-      delegate.begin()
+      guard
+        let panel = NSApp.windows.compactMap({ $0 as? SelectionPanel }).first(where: {
+          $0.isVisible && $0.frame.contains(overlap)
+        })
+      else { throw Problem("No panel above the test windows") }
+      for mode in [4, 1] {
+        if mode == 4 {
+          delegate.kind = mode
+        } else {
+          delegate.openPinchMode(board, userData: copy ? "clipboard:1" : "disk:1", error: nil)
+        }
+        send(.mouseMoved, exposed, to: panel)
+        precondition(delegate.selectedWindowID == rear.windowID, "Exposed rear window")
+        send(.mouseMoved, overlap, to: panel)
+        precondition(delegate.selectedWindowID == front.windowID, "Frontmost window")
+        let box = CGRect(
+          x: front.frame.minX, y: top - front.frame.maxY,
+          width: front.frame.width, height: front.frame.height)
+        precondition(panel.selection.hovered == panel.convertFromScreen(box))
+      }
+      // Press on the other window without an intervening mouseMoved event.
+      let click = copy ? exposed : overlap
+      send(.mouseMoved, copy ? overlap : exposed, to: panel)
+      send(.leftMouseDown, click, to: panel)
+      let chosen = copy ? rear.windowID : front.windowID
+      precondition(delegate.selectedWindowID == chosen)
+      try await Task.sleep(for: .milliseconds(160))
+      precondition(delegate.selectedWindowID == chosen)
+      send(.leftMouseUp, click, to: panel)
       precondition(delegate.shortcutDestination == nil)
       for _ in 0..<200 {
         if delegate.waiting == nil && !delegate.busy { break }
@@ -40,21 +114,35 @@ import ScreenCaptureKit
         at: directory, includingPropertiesForKeys: nil
       )
       .filter { $0.pathExtension == "png" }
+      let captured: NSImage?
       if copy {
-        precondition(
-          board.changeCount != count && NSImage(pasteboard: board) != nil && files.isEmpty)
+        precondition(board.changeCount != count && files.isEmpty)
+        captured = NSImage(pasteboard: board)
       } else {
-        precondition(
-          board.changeCount == count && files.count == 1 && NSImage(contentsOf: files[0]) != nil)
+        precondition(board.changeCount == count && files.count == 1)
+        captured = NSImage(contentsOf: files[0])
       }
+      // Both windows have the same dimensions. Verify the captured pixels too.
+      guard let data = captured?.tiffRepresentation, let bitmap = NSBitmapImageRep(data: data),
+        let center = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)?
+          .usingColorSpace(.sRGB)
+      else { throw Problem("Could not sample the captured window") }
+      precondition(
+        copy ? center.blueComponent > center.redComponent : center.redComponent > center.blueComponent,
+        "Expected the indigo rear window on the clipboard and the orange front window on disk")
       precondition(prefs.string(forKey: "imageAction") == savedAction)
     }
-    print("Verified separate clipboard and file captures with opposite saved preferences.")
+    print(
+      "Verified overlap, click-through, press locking and separate clipboard and file captures.")
   }
 
   @MainActor static func main() async throws {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if CommandLine.arguments.dropFirst().first == "--window-fixture" {
+      try await windowFixture()
+      return
+    }
     let delegate = App()
     precondition(delegate.status == nil)
     prefs.set(5, forKey: "kind")
@@ -171,7 +259,13 @@ import ScreenCaptureKit
     let services = plist["NSServices"] as! [[String: Any]]
     let serviceTitles = services.map { ($0["NSMenuItem"] as! [String: String])["default"]! }
     let data = services.compactMap { $0["NSUserData"] as? String }
-    precondition(Set(serviceTitles).count == 12 && Set(data).count == 12)
+    precondition(services.count == 9 && Set(serviceTitles).count == 9 && Set(data).count == 9)
+    let targets = ["Screen", "Window", "Region"]
+    for group in ["Capture to disk", "Capture to clipboard", "Record to disk"] {
+      let sorted = serviceTitles.sorted()
+      let rows = sorted.indices.filter { sorted[$0].hasPrefix("Pinch — " + group + " (") }
+      precondition(rows.count == 3 && rows.last! - rows.first! == 2)
+    }
     let primary = bar.contentView!.subviews.compactMap { $0 as? ToolButton }.first { $0.role == 7 }!
     for mode in 0...2 {
       for destination in ["clipboard", "disk"] {
@@ -180,7 +274,9 @@ import ScreenCaptureKit
         let saved = copy ? "open" : "copy"
         prefs.set(saved, forKey: "imageAction")
         let index = data.firstIndex(of: id)!
-        precondition(serviceTitles[index].hasSuffix(copy ? "to Clipboard" : "to Disk"))
+        let destinationName = copy ? "clipboard" : "disk"
+        precondition(
+          serviceTitles[index] == "Pinch — Capture to \(destinationName) (\(targets[mode]))")
         delegate.openPinchMode(.general, userData: id, error: nil)
         precondition(delegate.kind == mode && primary.text == (copy ? "Copy" : "Save"))
         precondition(delegate.shouldCopyScreenshot(control: false) == copy)
@@ -189,21 +285,51 @@ import ScreenCaptureKit
         precondition(prefs.string(forKey: "imageAction") == saved)
       }
     }
-    delegate.openPinchMode(.general, userData: "clipboard:3", error: nil)
-    precondition(delegate.kind == 2 && delegate.shortcutDestination == .disk)
+    for invalid in ["0", "1", "2", "clipboard:3", "disk:4"] {
+      precondition(!data.contains(invalid))
+      delegate.openPinchMode(.general, userData: invalid, error: nil)
+      precondition(delegate.kind == 2 && delegate.shortcutDestination == .disk)
+    }
     prefs.removeObject(forKey: "imageAction")
-    for mode in Toolbar.labels.indices {
-      precondition(data.contains(String(mode)))
+    for mode in 3...5 {
+      let index = data.firstIndex(of: String(mode))!
+      precondition(serviceTitles[index] == "Pinch — Record to disk (\(targets[mode - 3]))")
       delegate.openPinchMode(.general, userData: String(mode), error: nil)
       precondition(delegate.kind == mode && view.kind == mode && panel.isVisible)
       precondition(delegate.shortcutDestination == nil)
-      precondition(delegate.shouldCopyScreenshot(control: true) == (mode < 3))
+      precondition(!delegate.shouldCopyScreenshot(control: true))
     }
     delegate.busy = true
-    delegate.openPinchMode(.general, userData: "0", error: nil)
+    delegate.openPinchMode(.general, userData: "clipboard:0", error: nil)
     precondition(delegate.kind == 5)
     delegate.busy = false
-    print("Verified all twelve Services shortcuts and busy-state protection.")
+    delegate.kind = 2
+    precondition(!delegate.shouldCopyScreenshot(control: false))
+    precondition(delegate.shouldCopyScreenshot(control: true))
+    print("Verified six screenshot and three recording Services, plus ordinary toolbar capture.")
+    func space(_ window: NSWindow, repeatKey: Bool = false, flags: NSEvent.ModifierFlags = []) {
+      let key = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: flags,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+        context: nil, characters: " ", charactersIgnoringModifiers: " ",
+        isARepeat: repeatKey, keyCode: UInt16(kVK_Space))!
+      app.sendEvent(key)
+    }
+    for start in 0...5 {
+      delegate.kind = start
+      let expected = start < 3 ? 1 : 4
+      space(panel)
+      precondition(delegate.kind == expected && view.kind == expected)
+      space(bar, repeatKey: true)
+      space(bar)
+      precondition(delegate.kind == expected && panel.isVisible && delegate.waiting == nil)
+    }
+    for destination in ["clipboard", "disk"] {
+      delegate.openPinchMode(.general, userData: "\(destination):2", error: nil)
+      space(panel)
+      precondition(view.kind == 1 && delegate.shortcutDestination?.rawValue == destination)
+    }
+    print("Verified Space enters and stays in window mode for screenshots and recordings.")
     var hoverPoints: [CGPoint] = []
     view.onHover = { hoverPoints.append($0) }
     for mode in 0...5 {
@@ -302,7 +428,7 @@ import ScreenCaptureKit
     window.orderBack(nil)
     try await Task.sleep(for: .milliseconds(250))
     let screen = window.screen!
-    try await testDestinations(delegate, window: window, directory: url.deletingLastPathComponent())
+    try await testDestinations(delegate, directory: url.deletingLastPathComponent())
     let recorder = try RecordingSession(destination: url)
     guard
       try await recorder.start(

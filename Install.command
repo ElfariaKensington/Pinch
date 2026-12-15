@@ -14,6 +14,21 @@ codesign --verify --deep --strict "$sourceApp"
 [[ "$(plutil -extract CFBundleIdentifier raw "$sourceApp/Contents/Info.plist")" == local.pinch.capture ]]
 if [[ -d "$app" ]]; then
     [[ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" == local.pinch.capture ]] || { echo "Another app uses this name."; exit 1; }
+    # Keep the identity macOS granted access to across local and ZIP updates.
+    oldRequirement=$(codesign -d -r- "$app" 2>&1 | sed -n 's/^.*designated => //p')
+    if [[ -z "$oldRequirement" ]]; then
+        echo "Cannot verify the installed Pinch identity. The app was left unchanged." >&2
+        exit 1
+    fi
+    if [[ "$oldRequirement" != cdhash\ * ]]; then
+        newRequirement=$(codesign -d -r- "$sourceApp" 2>&1 | sed -n 's/^.*designated => //p')
+        if [[ -z "$newRequirement" ]] ||
+            ! codesign --verify --strict -R="$oldRequirement" "$sourceApp" 2>/dev/null ||
+            ! codesign --verify --strict -R="$newRequirement" "$app" 2>/dev/null; then
+            echo "This update changes the Pinch signing identity. Build from source with the same identity to keep screen access." >&2
+            exit 1
+        fi
+    fi
     if pgrep -f "^$app/Contents/MacOS/Pinch( |$)" >/dev/null; then
         echo "Open the Pinch toolbar and press Command-Q before reinstalling."; exit 1
     fi

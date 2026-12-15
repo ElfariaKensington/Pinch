@@ -9,7 +9,7 @@ A native screen recorder and screenshot tool for Apple silicon Macs running macO
 3. Run **Install.command** to install in `~/Applications`, launch at login, and assign **⇧⌘5** to Pinch. The installer saves the previous Screenshot toolbar setting and leaves the other screenshot shortcuts alone.
 4. Allow Pinch in **System Settings → Privacy & Security → Screen & System Audio Recording**. Reopen the app if macOS asks. Microphone access is only needed for microphone recording.
 
-Builds are ad hoc signed and have no Apple notarization. macOS may block a downloaded build or require fresh screen permission after an update. You can also build from source with Xcode and the macOS 26 SDK or newer.
+Release ZIPs are ad hoc signed and have no Apple notarization. macOS may block a downloaded build or require fresh screen permission after an update. You can also build from source with Xcode and the macOS 26 SDK or newer.
 
 To restore the previous shortcut, quit Pinch and run **Restore.command**. This also removes the login job. You can then delete the installed app. To revoke screen access, use System Settings.
 
@@ -17,17 +17,19 @@ To restore the previous shortcut, quit Pinch and run **Restore.command**. This a
 
 Open **System Settings → Keyboard → Keyboard Shortcuts → Services**. Under **General**, enable the **Pinch** actions you want. Double-click each shortcut field to assign an unused key combination.
 
-| Screenshot | Clipboard only | Disk only |
-|---|---|---|
-| Screen | Pinch — Copy Entire Screen to Clipboard | Pinch — Save Entire Screen to Disk |
-| Window | Pinch — Copy Selected Window to Clipboard | Pinch — Save Selected Window to Disk |
-| Region | Pinch — Copy Selected Portion to Clipboard | Pinch — Save Selected Portion to Disk |
+| Action | Screen | Window | Region |
+|---|---|---|---|
+| Capture to disk | Save the screen | Save a window | Save a region |
+| Capture to clipboard | Copy the screen | Copy a window | Copy a region |
+| Record to disk | Record the screen | Record a window | Record a region |
+
+Each name starts with **Pinch** and ends with the target in parentheses, such as **Pinch — Capture to disk (Window)**.
 
 The toolbar shows **Copy** or **Save** for these shortcuts. The choice applies to the current screenshot only, even if you hold Control. **Save** uses your last selected folder or the Desktop by default. **Copy** leaves no file. Canceling or switching to recording clears the temporary choice.
 
-The three **Capture** shortcuts use your usual **Save to** setting and support holding Control to copy. The three **Record** shortcuts open the corresponding recording tools.
+Open the toolbar with **⇧⌘5** to use your usual **Save to** setting or hold Control to copy.
 
-A shortcut opens the toolbar with that mode selected. Press Return to confirm or Escape to cancel. **⇧⌘5** still toggles the toolbar. Services shortcuts depend on the foreground app supporting macOS Services.
+A shortcut opens the toolbar with that mode selected. Press Return to confirm or Escape to cancel. Services shortcuts depend on the foreground app supporting macOS Services.
 
 ## Choose a recording mode
 
@@ -46,9 +48,9 @@ HDR movies use HEVC Main 10 with BT.2020 HLG. Regular SDR uses H.264 at a target
 
 ## Select and capture
 
-- Click a display or window to capture it. Drag a highlighted window to turn it into a movable region.
+- Click a display or window to capture it. When windows overlap, click the visible part of the window you want. Drag a highlighted window to turn it into a movable region.
 - Drag inside a region to move it. Drag any edge or corner to resize. Drag outside to draw another region. Double-click inside or press Return to start.
-- Tab and Shift-Tab cycle tools. Space switches between window and region. Arrow keys move a region by one point, or ten with Shift. Escape cancels selection.
+- Tab and Shift-Tab cycle tools. Space selects the window under the pointer and keeps the current screenshot or recording action. Pressing Space again stays in window mode. Arrow keys move a region by one point, or ten with Shift. Escape cancels selection.
 - For stills, hold Option to invert the window shadow setting. With the regular Capture tools, hold Control to copy to the clipboard. HDR screenshots use HEIC. SDR supports HEIC, JPEG and PNG.
 - The recording pill in the menu bar shows elapsed time and Stop when clicked. **⇧⌘5** and **⌃⌘Esc** also stop a recording. Click the timer to cancel a countdown.
 - Click a movie thumbnail to play, trim, share or delete it. Sweep right to dismiss. Hover pauses dismissal. Right-click for file actions. Stills open in the default viewer.
@@ -64,6 +66,14 @@ While the outline is visible, a temporary ScreenCaptureKit display stream suppli
 ## Build and release
 
 Run `./build.sh` to create `build/Pinch.app`. Run `./Install.command` from the checkout to build and install. Run `./package.sh` to create a ZIP with the app, compiled shortcut helper, install and restore commands, and a separate SHA-256 checksum in `dist/`.
+
+### Keep the same signing identity for local updates
+
+For a first development build, set `PINCH_SIGN_IDENTITY` to the fingerprint of a valid code signing identity in your login keychain. To pin it across builds, store only the 40-character certificate fingerprint in `~/Library/Application Support/Pinch/SigningIdentity`. The signing key remains in Keychain. With no explicit setting, the build reuses the installed Pinch certificate if available. A fresh build without a configured or installed identity uses ad hoc signing.
+
+Switching from ad hoc signing may require granting screen access again. The installer checks that updates to a certificate-signed app preserve its identity. Use a source build with the same signing identity for subsequent updates. Release packages always use ad hoc signing and exclude local development certificates.
+
+### Releases
 
 The **Build & Release** workflow checks and packages pushes to main and pull requests. To publish, run it manually from main and select **create_release**. The tag defaults to the version from Info.plist. A custom tag, title and prerelease flag are optional.
 

@@ -39,7 +39,7 @@ final class SelectionView: NSView {
 
   var hovered: CGRect? {
     didSet {
-      if hovered != oldValue, isWindow { refreshOutline(duration: 0.18) }
+      if hovered != oldValue, isWindow { refreshOutline(duration: 0.11) }
     }
   }
 
@@ -102,6 +102,7 @@ final class SelectionView: NSView {
   private var isDragging = false
   private var pendingChoice = false
   private var isRegion: Bool { kind == 2 || kind == 5 }
+  var trackingWindowClick: Bool { isWindow && gesture != nil }
   private var isWindow: Bool { kind == 1 || kind == 4 }
 
   private var highlight: CGRect {
@@ -177,15 +178,15 @@ final class SelectionView: NSView {
   }
 
   override func mouseDown(with event: NSEvent) {
-    // A grab always starts at the actual geometry, with no animation lag.
-    refreshOutline()
     let point = localPoint(for: event)
     pendingChoice = false
     isDragging = false
     gesture = nil
     guard isRegion else {
       onHover?(point)
-      pendingChoice = true
+      // Snap to the hit at mouse-down, even if the last hover is animating.
+      refreshOutline()
+      pendingChoice = !isWindow || !highlight.isEmpty
       if isWindow {
         let rect = highlight
         let move =
@@ -195,6 +196,7 @@ final class SelectionView: NSView {
       return
     }
 
+    refreshOutline()
     let edit: Edit
     if let handle = handle(at: point) {
       edit = .resize(handle)

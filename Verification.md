@@ -6,10 +6,12 @@ Run the commands from the project root. The build check works without screen acc
 |---|---|
 | `./test.sh` | Type-check the Swift sources for Apple silicon and macOS 26 |
 | `./test.sh outline` | Check edge colors, transparency and sample order over 45 high-contrast positions at 1× and 2×, sample the glow in SDR and HDR, and interrupt window transitions |
-| `./test.sh ui` | Check all 12 Services entries, saving a test window to the clipboard or to a file, Full Quality settings, live refraction during a continuous drag in both directions, rapid resizes and a minimum-size selection, pointer routing, region movement and resizing, the recording pill, thumbnails and trimming |
+| `./test.sh ui` | Check the three groups of Services entries, Space in screenshot and recording modes, overlapping windows under a click-through overlay, selection on mouse-down, captured pixels on the clipboard and disk, Full Quality settings, live refraction during a continuous drag in both directions, rapid resizes and a minimum-size selection, pointer routing, region movement and resizing, the recording pill, thumbnails and trimming |
 | `./test.sh live` | Record a generated test window in SDR and HDR, verify native and capped dimensions, inspect codecs and decode all frames |
 | `./test.sh replay /path/to/movie.mp4` | Compare the Smaller File writer against ScreenSnapOverlay on identical decoded HDR frames |
 
 For the optional replay, set `PINCH_REFERENCE` to the source directory containing the original ScreenSnapOverlay CaptureEngine.swift and CaptureOptions.swift. The test uses the same timestamps, omits audio and waits for writer capacity. It compares the encoded picture payloads and decoded pixels. Replaying a file measures encoder parity for those frames. It cannot predict file sizes for different desktop activity.
+
+To check signing continuity, verify each signed build against the other build's designated requirement with `codesign --verify -R`. An ad hoc replacement for a certificate-signed build should fail the installer check before it changes the installed app.
 
 The interactive tests briefly show test windows. Test media is temporary. A live recording can deliver fewer frames than its frame-rate ceiling, particularly on static screens.

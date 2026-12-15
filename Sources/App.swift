@@ -48,6 +48,44 @@ final class SelectionPanel: FloatingPanel {
   }
 }
 
+// Mouse hit testing honors window order and click-through regions. Query the
+// window below the selector so Pinch never has to hide or pass a real click.
+@MainActor private struct WindowHit {
+  let id: CGWindowID
+  let frame: CGRect
+
+  static func pick(at point: CGPoint, below panel: NSWindow) -> WindowHit? {
+    guard let primary = NSScreen.screens.first else { return nil }
+    var below = panel.windowNumber
+    var visited = Set<Int>()
+    while below > 0 {
+      let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: below)
+      guard number > 0, visited.insert(number).inserted, let id = CGWindowID(exactly: number)
+      else { return nil }
+      below = number
+      guard
+        let info =
+          (CGWindowListCopyWindowInfo(
+            [.optionIncludingWindow, .excludeDesktopElements], id) as? [[String: Any]])?.first,
+        let owner = info[kCGWindowOwnerPID as String] as? pid_t, owner != getpid(),
+        let level = info[kCGWindowLayer as String] as? Int,
+        level >= 0, level < NSWindow.Level.mainMenu.rawValue,
+        (info[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+        let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+        let box = CGRect(dictionaryRepresentation: bounds),
+        box.width > 10, box.height > 10
+      else { continue }
+      // Quartz is top-down relative to the primary display. Keep the complete
+      // window in global AppKit points until each display clips its own part.
+      let frame = CGRect(
+        x: box.minX, y: primary.frame.maxY - box.maxY,
+        width: box.width, height: box.height)
+      if frame.contains(point) { return WindowHit(id: id, frame: frame) }
+    }
+    return nil
+  }
+}
+
 private final class Surface {
   let screen: NSScreen
   let panel: SelectionPanel
@@ -68,12 +106,10 @@ private final class Surface {
   private var current: Surface?
   private var bar: Toolbar?
   private var barWindow: FloatingPanel?
-  private var windowListTask: Task<Void, Never>?
-  private var clearHighlight: Task<Void, Never>?
+  private var windowTracking: Task<Void, Never>?
   private var previousApp: NSRunningApplication?
-  var monitor: Any?
-  var windows: [SCWindow] = []
-  var selectedWindow: SCWindow?
+  private var monitor: Any?
+  private(set) var selectedWindowID: CGWindowID?
   var recorder: RecordingSession?
   var waiting: Task<Void, Never>?
   var busy = false
@@ -148,31 +184,6 @@ private final class Surface {
       NSWorkspace.shared.notificationCenter.addObserver(
         self, selector: #selector(dismissSelection), name: event, object: nil)
     }
-    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      guard let self, self.barWindow?.isVisible == true, NSApp.modalWindow == nil else {
-        return event
-      }
-      if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-        event.keyCode == kVK_ANSI_Q
-      {
-        self.hide()
-        NSApp.terminate(nil)
-        return nil
-      }
-      let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
-      switch event.keyCode {
-      case 53: self.hide()
-      case 36, 76: self.begin()
-      case 49: self.kind = (self.isVideo ? 3 : 0) + (self.kind % 3 == 1 ? 2 : 1)
-      case 123: self.current?.view.nudge(dx: -step, dy: 0)
-      case 124: self.current?.view.nudge(dx: step, dy: 0)
-      case 125: self.current?.view.nudge(dx: 0, dy: -step)
-      case 126: self.current?.view.nudge(dx: 0, dy: step)
-      case 48: self.kind = (self.kind + (event.modifierFlags.contains(.shift) ? 5 : 1)) % 6
-      default: return event
-      }
-      return nil
-    }
     let normalLaunch =
       notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? true
     if normalLaunch && !CommandLine.arguments.contains("--background") { toggle() }
@@ -191,6 +202,7 @@ private final class Surface {
     else { return }
     let destination: ScreenshotDestination?
     if fields.count == 1 {
+      guard mode >= 3 else { return }
       destination = nil
     } else {
       guard fields.count == 2, mode < 3,
@@ -278,6 +290,41 @@ private final class Surface {
       show()
     }
   }
+  private func monitorSelectionKeys() {
+    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard let self, self.barWindow?.isVisible == true, NSApp.modalWindow == nil else {
+        return event
+      }
+      if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+        event.keyCode == kVK_ANSI_Q
+      {
+        self.hide()
+        NSApp.terminate(nil)
+        return nil
+      }
+      let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+      switch event.keyCode {
+      case 53: self.hide()
+      case 36, 76:
+        self.updateHover()
+        self.begin()
+      case UInt16(kVK_Space):
+        guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+        else { return event }
+        // Keep the capture type and any one-shot Copy or Disk destination.
+        // Holding Space must not switch back to a region.
+        if !event.isARepeat && self.kind % 3 != 1 { self.kind = self.isVideo ? 4 : 1 }
+      case 123: self.current?.view.nudge(dx: -step, dy: 0)
+      case 124: self.current?.view.nudge(dx: step, dy: 0)
+      case 125: self.current?.view.nudge(dx: 0, dy: -step)
+      case 126: self.current?.view.nudge(dx: 0, dy: step)
+      case 48: self.kind = (self.kind + (event.modifierFlags.contains(.shift) ? 5 : 1)) % 6
+      default: return event
+      }
+      return nil
+    }
+  }
+
   func show(destination: ScreenshotDestination? = nil) {
     if bar != nil { hide() }
     guard CGPreflightScreenCaptureAccess() else {
@@ -346,6 +393,7 @@ private final class Surface {
     panel.contentView = toolbar
     panel.isMovableByWindowBackground = true
     barWindow = panel
+    monitorSelectionKeys()
     panel.orderFrontRegardless()
     NSApp.activate()
     current?.panel.makeKey()
@@ -354,76 +402,56 @@ private final class Surface {
   func refresh() {
     let title = shortcutDestination.map { $0 == .clipboard ? "Copy" : "Save" }
     bar?.update(kind, hdr, screenshotTitle: title)
-    clearHighlight?.cancel()
-    clearHighlight = nil
     for layer in surfaces { layer.view.kind = kind }
     if kind % 3 == 1 {
-      loadWindows()
       updateHover()
-    }
-  }
-  func loadWindows() {
-    guard windowListTask == nil, let toolbar = bar else { return }
-    windowListTask = Task { [weak toolbar] in
-      defer { if let toolbar, bar === toolbar { windowListTask = nil } }
-      do {
-        let list = try await ScreenCaptureKit.SCShareableContent.excludingDesktopWindows(
-          true, onScreenWindowsOnly: true)
-        guard !Task.isCancelled, let toolbar, bar === toolbar else { return }
-        windows = list.windows.filter {
-          $0.windowLayer == 0 && $0.owningApplication?.processID != getpid() && $0.frame.width > 10
-            && $0.frame.height > 10
+      // Recheck the stack under a stationary pointer if a window moves,
+      // opens or closes. Mouse events and clicks still resolve immediately.
+      if windowTracking == nil {
+        windowTracking = Task { [weak self] in
+          while !Task.isCancelled {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            guard let self else { return }
+            self.updateHover()
+          }
         }
-        updateHover()
-      } catch {
-        guard !Task.isCancelled, let toolbar, bar === toolbar else { return }
-        hide()
-        alert(error)
       }
+    } else {
+      stopWindowTracking()
     }
   }
-  func updateHover() {
-    guard kind % 3 == 1 else { return }
-    let p = NSEvent.mouseLocation
-    if let layer = surfaces.first(where: { $0.screen.frame.contains(p) }) {
-      hover(layer.panel.convertPoint(fromScreen: p), on: layer)
-    }
+
+  private func stopWindowTracking() {
+    windowTracking?.cancel()
+    windowTracking = nil
+    selectedWindowID = nil
+    for surface in surfaces { surface.view.hovered = nil }
   }
+
+  private func updateHover() {
+    guard kind % 3 == 1, !surfaces.contains(where: { $0.view.trackingWindowClick }) else { return }
+    let point = NSEvent.mouseLocation
+    guard barWindow?.frame.contains(point) != true,
+      let layer = surfaces.first(where: { $0.screen.frame.contains(point) })
+    else { return }
+    hover(layer.panel.convertPoint(fromScreen: point), on: layer)
+  }
+
   private func hover(_ point: CGPoint, on layer: Surface) {
-    let s = layer.screen.frame
-    let top = NSScreen.screens[0].frame.maxY
-    let location = CGPoint(x: s.minX + point.x, y: top - s.minY - point.y)
+    guard !layer.view.trackingWindowClick else { return }
+    let location = layer.panel.convertPoint(toScreen: point)
+    let match = WindowHit.pick(at: location, below: layer.panel)
     current = layer
-    guard let match = windows.first(where: { $0.frame.contains(location) }) else {
-      // Cross small gaps between windows without flashing the whole screen dark.
-      // The old target is ineligible for capture as soon as the pointer leaves it.
-      selectedWindow = nil
-      if clearHighlight == nil && surfaces.contains(where: { $0.view.hovered != nil }) {
-        clearHighlight = Task { [weak self] in
-          do { try await Task.sleep(for: .milliseconds(75)) } catch { return }
-          guard let self else { return }
-          self.clearHighlight = nil
-          self.surfaces.forEach { $0.view.hovered = nil }
-        }
-      }
-      return
-    }
-    clearHighlight?.cancel()
-    clearHighlight = nil
-    selectedWindow = match
+    selectedWindowID = match?.id
     for surface in surfaces {
-      let frame = surface.screen.frame
-      surface.view.hovered = CGRect(
-        x: match.frame.minX - frame.minX, y: top - match.frame.maxY - frame.minY,
-        width: match.frame.width, height: match.frame.height)
+      surface.view.hovered = match.map { surface.panel.convertFromScreen($0.frame) }
     }
   }
   func hide(restoreFocus: Bool = true) {
+    if let monitor { NSEvent.removeMonitor(monitor) }
+    monitor = nil
     shortcutDestination = nil
-    clearHighlight?.cancel()
-    clearHighlight = nil
-    windowListTask?.cancel()
-    windowListTask = nil
+    stopWindowTracking()
     barWindow?.orderOut(nil)
     barWindow = nil
     bar = nil
@@ -433,8 +461,6 @@ private final class Surface {
     }
     surfaces.removeAll()
     current = nil
-    windows = []
-    selectedWindow = nil
     if restoreFocus, NSApp.isActive, let previousApp, !previousApp.isTerminated,
       previousApp.processIdentifier != getpid()
     {
@@ -485,9 +511,9 @@ private final class Surface {
       permission(destination: shortcutDestination)
       return
     }
-    if kind % 3 == 1 && selectedWindow == nil {
+    if kind % 3 == 1 && selectedWindowID == nil {
       NSSound.beep()
-      loadWindows()
+      updateHover()
       return
     }
     let screen = layer.screen
@@ -501,7 +527,7 @@ private final class Surface {
       ? CGRect(
         x: rect.minX, y: layer.view.bounds.height - rect.maxY, width: rect.width,
         height: rect.height) : nil
-    let windowID = kind % 3 == 1 ? selectedWindow?.windowID : nil
+    let windowID = kind % 3 == 1 ? selectedWindowID : nil
     let copy = shouldCopyScreenshot(control: NSEvent.modifierFlags.contains(.control))
     let shadow = prefs.bool(forKey: "shadow") != NSEvent.modifierFlags.contains(.option)
     hide()
