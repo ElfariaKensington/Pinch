@@ -1,0 +1,98 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: Publish a GitHub Release in addition to the build artifact
+        required: true
+        type: boolean
+        default: false
+      tag:
+        description: Optional tag (defaults to the version in Info.plist)
+        type: string
+      release_name:
+        description: Optional release title
+        type: string
+      prerelease:
+        description: Mark as prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 25
+    outputs:
+      version: ${{ steps.app.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Select newest available Xcode
+        run: |
+          set -euo pipefail
+          best=$(find /Applications -maxdepth 1 -name 'Xcode_*.app' -type d | sort -V | tail -1)
+          if [[ -n "$best" ]]; then
+            echo "DEVELOPER_DIR=$best/Contents/Developer" >> "$GITHUB_ENV"
+          fi
+
+      - name: Check sources and scripts
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          plutil -lint Info.plist
+          for script in *.command *.sh; do zsh -n "$script"; done
+          ./test.sh
+
+      - name: Build and verify the macOS package
+        id: app
+        run: |
+          set -euo pipefail
+          ./package.sh
+          ditto -x -k dist/*.zip "$RUNNER_TEMP/extracted"
+          codesign --verify --strict --deep "$RUNNER_TEMP/extracted/Pinch/Pinch.app"
+          codesign --verify --strict "$RUNNER_TEMP/extracted/Pinch/PinchShortcut"
+          echo "version=$(plutil -extract CFBundleShortVersionString raw Info.plist)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pinch-v${{ steps.app.outputs.version }}-macos-arm64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.create_release && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Pinch-v${{ needs.build.outputs.version }}-macos-arm64
+          path: dist
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TAG_INPUT: ${{ inputs.tag }}
+          TITLE_INPUT: ${{ inputs.release_name }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          tag="${TAG_INPUT:-v$VERSION}"
+          [[ "$tag" =~ ^v[0-9]+(\.[0-9]+)+([-+][a-zA-Z0-9.-]+)?$ ]] || { echo "Use a version tag like v1.12"; exit 1; }
+          (cd dist && sha256sum -c *.sha256)
+          args=(--repo "$GITHUB_REPOSITORY" --title "${TITLE_INPUT:-Pinch $tag}" --target "$GITHUB_SHA" --generate-notes)
+          if [[ "$PRERELEASE" == true ]]; then args+=(--prerelease); fi
+          gh release create "$tag" dist/*.zip dist/*.sha256 "${args[@]}"

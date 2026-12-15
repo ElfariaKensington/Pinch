@@ -1,0 +1,343 @@
+import AppKit
+
+final class SelectionView: NSView {
+  private var outline: SelectionOutline?
+  var glass: EdgeGlass? { outline?.glass }
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
+    wantsLayer = true
+    if let layer { outline = SelectionOutline(in: layer) }
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  var selection: CGRect = .zero {
+    didSet {
+      if selection != oldValue { refreshOutline(duration: isDragging ? 0 : 0.10) }
+    }
+  }
+
+  var kind = 0 {
+    didSet {
+      guard kind != oldValue else { return }
+      gesture = nil
+      pendingChoice = false
+      isDragging = false
+      refreshOutline(duration: 0.18)
+      if let window {
+        updateCursor(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
+      }
+    }
+  }
+
+  var hovered: CGRect? {
+    didSet {
+      if hovered != oldValue, isWindow { refreshOutline(duration: 0.18) }
+    }
+  }
+
+  var onHover: ((CGPoint) -> Void)?
+  var onDetach: (() -> Void)?
+  var onChoose: (() -> Void)?
+  var onChange: ((CGRect) -> Void)?
+
+  private enum Handle {
+    case bottomLeft, bottom, bottomRight, right, topRight, top, topLeft, left
+
+    var horizontal: CGFloat {
+      switch self {
+      case .bottomLeft, .left, .topLeft: 0
+      case .bottom, .top: 0.5
+      case .bottomRight, .right, .topRight: 1
+      }
+    }
+
+    var vertical: CGFloat {
+      switch self {
+      case .bottomLeft, .bottom, .bottomRight: 0
+      case .left, .right: 0.5
+      case .topLeft, .top, .topRight: 1
+      }
+    }
+
+    var cursor: NSCursor {
+      let position: NSCursor.FrameResizePosition
+      switch self {
+      case .bottomLeft: position = .bottomLeft
+      case .bottom: position = .bottom
+      case .bottomRight: position = .bottomRight
+      case .right: position = .right
+      case .topRight: position = .topRight
+      case .top: position = .top
+      case .topLeft: position = .topLeft
+      case .left: position = .left
+      }
+      return .frameResize(position: position, directions: .all)
+    }
+
+  }
+
+  private enum Edit {
+    case redraw
+    case move
+    case resize(Handle)
+  }
+
+  private struct Gesture {
+    let edit: Edit
+    let start: CGPoint
+    let original: CGRect
+  }
+
+  private var mouseTracking: NSTrackingArea?
+  private var gesture: Gesture?
+  private var isDragging = false
+  private var pendingChoice = false
+  private var isRegion: Bool { kind == 2 || kind == 5 }
+  private var isWindow: Bool { kind == 1 || kind == 4 }
+
+  private var highlight: CGRect {
+    let rect = isRegion ? selection : (isWindow ? (hovered ?? .zero).intersection(bounds) : .zero)
+    guard !rect.isEmpty, window != nil else { return rect }
+    return backingAlignedRect(rect, options: .alignAllEdgesNearest)
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    refreshOutline()
+  }
+
+  private func refreshOutline(duration: CFTimeInterval = 0) {
+    let rect = highlight
+    let display = window?.screen ?? NSScreen.main
+    outline?.update(
+      rect, in: bounds, dim: isWindow || isRegion,
+      extended: (display?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1,
+      duration: duration)
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    NSGraphicsContext.current?.cgContext.clear(dirtyRect)
+    if isRegion && isDragging { drawSize() }
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let mouseTracking { removeTrackingArea(mouseTracking) }
+    let area = NSTrackingArea(
+      rect: .zero,
+      options: [.inVisibleRect, .activeAlways, .mouseMoved, .mouseEnteredAndExited, .cursorUpdate],
+      owner: self,
+      userInfo: nil
+    )
+    addTrackingArea(area)
+    mouseTracking = area
+  }
+
+  override func hitTest(_ point: NSPoint) -> NSView? { bounds.contains(point) ? self : nil }
+  override func scrollWheel(with event: NSEvent) {}
+  override func rightMouseDown(with event: NSEvent) {}
+  override func otherMouseDown(with event: NSEvent) {}
+  override func magnify(with event: NSEvent) {}
+  override func swipe(with event: NSEvent) {}
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override var mouseDownCanMoveWindow: Bool { false }
+
+  override func cursorUpdate(with event: NSEvent) {
+    updateCursor(at: localPoint(for: event))
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    mouseMoved(with: event)
+  }
+
+  override func mouseExited(with event: NSEvent) {
+    if gesture == nil { NSCursor.arrow.set() }
+  }
+
+  override func mouseMoved(with event: NSEvent) {
+    let point = localPoint(for: event)
+    onHover?(point)
+    updateCursor(at: point)
+  }
+
+  override func mouseDown(with event: NSEvent) {
+    // A grab always starts at the actual geometry, with no animation lag.
+    refreshOutline()
+    let point = localPoint(for: event)
+    pendingChoice = false
+    isDragging = false
+    gesture = nil
+    guard isRegion else {
+      onHover?(point)
+      pendingChoice = true
+      if isWindow {
+        let rect = highlight
+        let move =
+          rect.contains(point) && (rect.width < bounds.width || rect.height < bounds.height)
+        gesture = Gesture(edit: move ? .move : .redraw, start: point, original: rect)
+      }
+      return
+    }
+
+    let edit: Edit
+    if let handle = handle(at: point) {
+      edit = .resize(handle)
+    } else if selection.contains(point) {
+      edit = .move
+      pendingChoice = event.clickCount == 2
+    } else {
+      edit = .redraw
+    }
+    gesture = Gesture(edit: edit, start: point, original: selection)
+    updateCursor(at: point)
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    guard let gesture else { return }
+    let point = localPoint(for: event)
+    let dx = point.x - gesture.start.x
+    let dy = point.y - gesture.start.y
+    if isWindow {
+      guard hypot(dx, dy) >= 3 else { return }
+      // The mode change clears the old hover gesture. Keep its original anchor.
+      onDetach?()
+      guard isRegion else { return }
+      self.gesture = gesture
+      updateCursor(at: point)
+    }
+    pendingChoice = false
+    isDragging = true
+    switch gesture.edit {
+    case .redraw:
+      let start = bounded(gesture.start)
+      let end = bounded(point)
+      guard abs(dx) >= 3 || abs(dy) >= 3 else { return }
+      let w = max(16, abs(start.x - end.x))
+      let h = max(16, abs(start.y - end.y))
+      let rect = CGRect(
+        x: dx < 0 ? start.x - w : start.x, y: dy < 0 ? start.y - h : start.y,
+        width: w, height: h)
+      setUserSelection(moved(rect, dx: 0, dy: 0))
+    case .move:
+      setUserSelection(moved(gesture.original, dx: dx, dy: dy))
+    case .resize(let handle):
+      setUserSelection(resized(gesture.original, from: handle, dx: dx, dy: dy))
+    }
+    needsDisplay = true
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    let point = localPoint(for: event)
+    let choose = pendingChoice && !isDragging && bounds.contains(point)
+    pendingChoice = false
+    gesture = nil
+    isDragging = false
+    needsDisplay = true
+    updateCursor(at: point)
+    if choose { onChoose?() }
+  }
+
+  func nudge(dx: CGFloat, dy: CGFloat) {
+    guard isRegion, !selection.isEmpty else { return }
+    setUserSelection(moved(selection, dx: dx, dy: dy))
+    if let window {
+      updateCursor(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    }
+  }
+
+  private func setUserSelection(_ rect: CGRect) {
+    guard rect != selection else { return }
+    selection = rect
+    onChange?(rect)
+  }
+
+  private func localPoint(for event: NSEvent) -> CGPoint {
+    convert(event.locationInWindow, from: nil)
+  }
+
+  private func bounded(_ point: CGPoint) -> CGPoint {
+    CGPoint(
+      x: min(max(bounds.minX, point.x), bounds.maxX),
+      y: min(max(bounds.minY, point.y), bounds.maxY)
+    )
+  }
+
+  private func moved(_ rect: CGRect, dx: CGFloat, dy: CGFloat) -> CGRect {
+    let width = min(rect.width, bounds.width)
+    let height = min(rect.height, bounds.height)
+    return CGRect(
+      x: min(max(bounds.minX, rect.minX + dx), bounds.maxX - width),
+      y: min(max(bounds.minY, rect.minY + dy), bounds.maxY - height),
+      width: width,
+      height: height
+    )
+  }
+
+  private func resized(_ rect: CGRect, from handle: Handle, dx: CGFloat, dy: CGFloat) -> CGRect {
+    let minX =
+      handle.horizontal == 0 ? max(bounds.minX, min(rect.maxX - 16, rect.minX + dx)) : rect.minX
+    let maxX =
+      handle.horizontal == 1 ? min(bounds.maxX, max(rect.minX + 16, rect.maxX + dx)) : rect.maxX
+    let minY =
+      handle.vertical == 0 ? max(bounds.minY, min(rect.maxY - 16, rect.minY + dy)) : rect.minY
+    let maxY =
+      handle.vertical == 1 ? min(bounds.maxY, max(rect.minY + 16, rect.maxY + dy)) : rect.maxY
+    return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+  }
+
+  private func handle(at point: CGPoint) -> Handle? {
+    guard !selection.isEmpty else { return nil }
+    if hypot(point.x - selection.midX, point.y - selection.midY) < 4 { return nil }
+    let r = selection
+    guard r.insetBy(dx: -7, dy: -7).contains(point) else { return nil }
+    let x = min(abs(point.x - r.minX), abs(point.x - r.maxX))
+    let y = min(abs(point.y - r.minY), abs(point.y - r.maxY))
+    let left = point.x < r.midX
+    let bottom = point.y < r.midY
+    let corner = min(15, min(r.width, r.height) / 3)
+    if x <= corner, y <= corner {
+      return left ? (bottom ? .bottomLeft : .topLeft) : (bottom ? .bottomRight : .topRight)
+    }
+    if x <= min(5, r.width / 4) { return left ? .left : .right }
+    if y <= min(5, r.height / 4) { return bottom ? .bottom : .top }
+    return nil
+  }
+
+  private func updateCursor(at point: CGPoint) {
+    guard bounds.contains(point) else { return }
+    guard isRegion else {
+      (isWindow ? NSCursor.pointingHand : NSCursor.arrow).set()
+      return
+    }
+    if let gesture {
+      switch gesture.edit {
+      case .redraw: NSCursor.crosshair.set()
+      case .move: NSCursor.closedHand.set()
+      case .resize(let handle): handle.cursor.set()
+      }
+    } else if let handle = handle(at: point) {
+      handle.cursor.set()
+    } else {
+      (selection.contains(point) ? NSCursor.openHand : NSCursor.crosshair).set()
+    }
+  }
+
+  private func drawSize() {
+    let label = "\(Int(selection.width.rounded())) × \(Int(selection.height.rounded()))" as NSString
+    let attributes: [NSAttributedString.Key: Any] = [
+      .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+      .foregroundColor: NSColor.white,
+    ]
+    let size = label.size(withAttributes: attributes)
+    let width = size.width + 14
+    let height = size.height + 7
+    let x = min(max(bounds.minX + 4, selection.midX - width / 2), bounds.maxX - width - 4)
+    let below = selection.minY - height - 9
+    let y = below >= bounds.minY + 4 ? below : min(bounds.maxY - height - 4, selection.minY + 9)
+    let background = NSBezierPath(
+      roundedRect: CGRect(x: x, y: y, width: width, height: height), xRadius: 5, yRadius: 5)
+    NSColor.black.withAlphaComponent(0.76).setFill()
+    background.fill()
+    label.draw(at: CGPoint(x: x + 7, y: y + 3.5), withAttributes: attributes)
+  }
+}

@@ -1,0 +1,229 @@
+import AVFoundation
+import AppKit
+
+@main struct RecordingUI {
+  @MainActor static func main() async throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let delegate = App()
+    precondition(delegate.status == nil)
+    prefs.set(5, forKey: "kind")
+    prefs.set(false, forKey: "fullQuality")
+    prefs.set(true, forKey: "compact1080")
+    for hdr in [false, true] {
+      prefs.set(hdr, forKey: "hdr")
+      let options = delegate.options()
+      let toggle = options.item(withTitle: "Full Quality") as! ActionItem
+      toggle.invoke()
+      let full = delegate.options()
+      precondition(full.item(withTitle: "Full Quality")?.state == .on)
+      precondition(full.item(withTitle: "Resolution") == nil)
+      precondition(full.item(withTitle: "Microphone") != nil)
+      precondition(full.item(withTitle: "Record System Audio") != nil)
+      (full.item(withTitle: "Full Quality") as! ActionItem).invoke()
+      precondition(
+        delegate.options().item(withTitle: "Resolution")?.submenu?.item(withTitle: "Up to 1080p")?
+          .state == .on)
+    }
+    prefs.set(false, forKey: "compact1080")
+    delegate.toggle()
+    try await Task.sleep(for: .milliseconds(300))
+    guard let bar = app.windows.first(where: { $0.contentView is Toolbar && $0.isVisible }) else {
+      throw Problem("No toolbar after toggle")
+    }
+    precondition(bar.level.rawValue > NSWindow.Level.statusBar.rawValue)
+    print("Toolbar level", bar.level.rawValue, "idle status", delegate.status == nil)
+    guard
+      let panel = app.windows.compactMap({ $0 as? SelectionPanel }).first(where: { $0.isVisible })
+    else { throw Problem("No selection surface") }
+    let view = panel.selection
+    if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+      for _ in 0..<70 {
+        if view.glass?.layer.isHidden == false { break }
+        try await Task.sleep(for: .milliseconds(25))
+      }
+      precondition(view.glass?.layer.isHidden == false)
+      print("Live refraction started.")
+    }
+    precondition(!panel.ignoresMouseEvents && !panel.isMovable)
+    precondition(
+      !panel.isOpaque && panel.backgroundColor!.alphaComponent > 0
+        && panel.backgroundColor!.alphaComponent < 0.1)
+    precondition(!panel.styleMask.contains(.nonactivatingPanel))
+    precondition(panel.level.rawValue < bar.level.rawValue)
+    let inside = NSPoint(x: view.selection.midX, y: view.selection.midY)
+    let outside = NSPoint(x: 12, y: 12)
+    for p in [inside, outside] {
+      precondition(panel.contentView?.hitTest(p) === view)
+      let top = NSWindow.windowNumber(
+        at: panel.convertPoint(toScreen: p), belowWindowWithWindowNumber: 0)
+      precondition(top == panel.windowNumber, "Pointer would hit a different window")
+    }
+    var hoverPoints: [CGPoint] = []
+    view.onHover = { hoverPoints.append($0) }
+    for mode in 0...5 {
+      delegate.kind = mode
+      let move = NSEvent.mouseEvent(
+        with: .mouseMoved, location: inside, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+        context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+      panel.sendEvent(move)
+      precondition(hoverPoints.last == inside && !panel.isOpaque && !panel.ignoresMouseEvents)
+    }
+    precondition(hoverPoints.count == 6)
+    print("Verified live surface, foreground input and pointer routing in all six modes.")
+    var choices = 0
+    view.onChoose = { choices += 1 }
+    // Local test events only. Exercise the same window dispatch as a real drag.
+    @MainActor func drag(_ x: CGFloat, _ y: CGFloat, _ dx: CGFloat, _ dy: CGFloat, clicks: Int = 1)
+    {
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseDragged, .leftMouseUp] {
+        if type == .leftMouseDragged && dx == 0 && dy == 0 { continue }
+        let p = type == .leftMouseDown ? NSPoint(x: x, y: y) : NSPoint(x: x + dx, y: y + dy)
+        let event = NSEvent.mouseEvent(
+          with: type, location: view.convert(p, to: nil), modifierFlags: [],
+          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+          context: nil, eventNumber: 0, clickCount: clicks, pressure: 1)!
+        panel.sendEvent(event)
+      }
+    }
+    let original = CGRect(x: 100, y: 100, width: 300, height: 200)
+    for mode in [5, 2] {
+      delegate.kind = mode
+      view.selection = original
+      drag(200, 200, 80, 30)
+      precondition(view.selection == original.offsetBy(dx: 80, dy: 30))
+      drag(220, 200, -80, -30, clicks: 2)
+      precondition(view.selection == original && choices == 0)
+      drag(400, 165, 30, 0)
+      precondition(view.selection.width == 330)
+      drag(100, 237, 20, 0)
+      drag(178, 300, 0, 40)
+      drag(310, 100, 0, 10)
+      precondition(view.selection == CGRect(x: 120, y: 110, width: 310, height: 230))
+      drag(425, 335, -12, -5)
+      precondition(view.selection == CGRect(x: 120, y: 110, width: 298, height: 225))
+      drag(40, 40, 75, 80)
+      precondition(view.selection == CGRect(x: 40, y: 40, width: 75, height: 80))
+      drag(65, 65, -90, -100)
+      precondition(view.selection.origin == .zero)
+      drag(35, 40, 0, 0, clicks: 2)
+      precondition(choices == 1)
+      choices = 0
+    }
+    view.onHover = { [weak view] _ in view?.hovered = original }
+    for mode in [4, 1] {
+      delegate.kind = mode
+      drag(160, 180, 40, 30)
+      precondition(delegate.kind == mode + 1 && view.selection == original.offsetBy(dx: 40, dy: 30))
+      precondition(choices == 0)
+      delegate.kind = mode
+      drag(160, 180, 0, 0)
+      precondition(choices == 1)
+      choices = 0
+    }
+    print("Verified region move, resize, redraw, bounds, double-click drag and window detachment.")
+    delegate.kind = 3
+    delegate.hide()
+    precondition(!panel.isVisible)
+    precondition(view.glass?.layer.isHidden == true)
+    let url = URL(fileURLWithPath: CommandLine.arguments[1])
+    guard !FileManager.default.fileExists(atPath: url.path) else {
+      throw Problem("Test file exists.")
+    }
+    let window = NSWindow(
+      contentRect: .init(x: 360, y: 360, width: 1028, height: 800),
+      styleMask: .borderless, backing: .buffered, defer: false)
+    window.backgroundColor = .systemIndigo
+    let title = NSTextField(labelWithString: "Pinch")
+    title.font = .systemFont(ofSize: 42, weight: .bold)
+    title.textColor = .white
+    title.sizeToFit()
+    window.contentView?.addSubview(title)
+    window.orderBack(nil)
+    try await Task.sleep(for: .milliseconds(250))
+    let screen = window.screen!
+    let recorder = try RecordingSession(destination: url)
+    guard
+      try await recorder.start(
+        screen: screen, region: nil, windowID: CGWindowID(window.windowNumber),
+        hdr: true, audio: false, mic: nil, clicks: false)
+    else {
+      throw Problem("Test recording failed.")
+    }
+    prefs.set(true, forKey: "thumbnail")
+    delegate.recorder = recorder
+    delegate.showStatus(countdown: false)
+    precondition(delegate.status?.button?.title == "")
+    precondition(delegate.status?.button?.image != nil)
+    precondition(delegate.status?.button?.action == #selector(App.statusClick))
+    print("Recording with icon only.")
+    for i in 0..<65 {
+      title.setFrameOrigin(.init(x: 180 + i * 2, y: 170))
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    delegate.statusClick()
+    try await Task.sleep(for: .milliseconds(380))
+    guard let expanded = delegate.pill.panel, expanded.isVisible else {
+      throw Problem("Missing recording panel")
+    }
+    precondition(delegate.status != nil && delegate.recorder != nil)
+    print("Pill expands:", expanded.frame)
+    delegate.statusClick()
+    precondition(delegate.pill.panel == nil && delegate.recorder != nil)
+    delegate.statusClick()
+    delegate.pill.stopNow()
+    precondition(delegate.status == nil && delegate.pill.panel == nil)
+    for _ in 0..<160 {
+      if !delegate.stopping { break }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    window.orderOut(nil)
+    guard let thumb = delegate.thumbnail.panel, let card = thumb.contentView as? PreviewCard
+    else { throw Problem("Missing thumbnail") }
+    precondition(screen.frame.contains(thumb.frame) && thumb.alphaValue == 1 && thumb.isVisible)
+    let titles = card.contextMenu().items.filter { !$0.isSeparatorItem }.map { $0.title }
+    precondition(
+      titles == [
+        "Save to Desktop", "Save to Documents", "Open in Mail",
+        "Open in QuickTime Player", "Open in Photos", "Show in Finder", "Delete", "Markup", "Close",
+      ])
+    print("Stopped, removed menu item, presented thumbnail", thumb.frame)
+    card.pause(true)
+    try await Task.sleep(for: .milliseconds(300))
+    _ = card.accessibilityPerformPress()
+    try await Task.sleep(for: .milliseconds(650))
+    guard let editor = app.windows.first(where: { $0.title == "Screen Recording" && $0.isVisible })
+    else { throw Problem("Movie editor missing.") }
+    print("Opened the movie editor.")
+    editor.close()
+    try await MovieTrim.save(
+      url,
+      range: CMTimeRange(
+        start: CMTime(seconds: 0.5, preferredTimescale: 600),
+        duration: CMTime(seconds: 1.5, preferredTimescale: 600)))
+    let duration = try await AVURLAsset(url: url).load(.duration)
+    print("Trimmed duration", duration.seconds)
+    precondition(abs(duration.seconds - 1.5) < 0.1)
+    let show = Task { @MainActor in await delegate.thumbnail.show(url, on: screen) }
+    try await Task.sleep(for: .milliseconds(150))
+    let midX = delegate.thumbnail.panel?.frame.minX
+    await show.value
+    guard let sliding = delegate.thumbnail.panel,
+      let slidingCard = sliding.contentView as? PreviewCard
+    else { throw Problem("Missing slide") }
+    print("Slide", midX as Any, "to", sliding.frame.minX)
+    let x = sliding.frame.minX
+    slidingCard.moveSlide(90, at: 1)
+    precondition(sliding.frame.minX == x + 90)
+    slidingCard.finishSlide()
+    precondition(delegate.thumbnail.panel == nil)
+    try await Task.sleep(for: .milliseconds(420))
+    precondition(!sliding.isVisible)
+    await delegate.thumbnail.show(url, on: screen)
+    try await Task.sleep(for: .seconds(5.7))
+    precondition(delegate.thumbnail.panel == nil)
+    precondition(delegate.status == nil)
+    print("Verified timeout and idle status.")
+  }
+}

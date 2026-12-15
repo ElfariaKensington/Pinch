@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>Pinch</string>
+	<key>CFBundleExecutable</key>
+	<string>Pinch</string>
+	<key>CFBundleIconFile</key>
+	<string>Pinch.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.pinch.capture</string>
+	<key>CFBundleName</key>
+	<string>Pinch</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.12</string>
+	<key>CFBundleVersion</key>
+	<string>14</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>26.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Include Mac audio when Record System Audio is enabled.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Record your voice when you select a microphone in Options.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Capture a screenshot or movie of the screen, window, or area you select.</string>
+</dict>
+</plist>
