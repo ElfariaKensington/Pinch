@@ -89,16 +89,20 @@ final class CaptureEngine {
                 scaleToFHD: !fullQuality
             )
 
-            let config = SCStreamConfiguration()
+            let config: SCStreamConfiguration
+            if format == .hdr {
+                // Keep the stream and encoder in the same BT.2020 PQ space.
+                // Setting only a 10-bit pixel format clips highlights before encoding.
+                config = SCStreamConfiguration(preset: .captureHDRRecordingPreservedSDRHDR10)
+            } else {
+                config = SCStreamConfiguration()
+                config.pixelFormat = kCVPixelFormatType_32BGRA
+            }
             config.width = fhdSize.width
             config.height = fhdSize.height
             config.minimumFrameInterval = CMTime(value: 1, timescale: fullQuality ? 60 : 30)
             config.queueDepth = fullQuality ? 4 : 8
             config.showsCursor = true
-            config.captureDynamicRange = (format == .hdr) ? .hdrLocalDisplay : .SDR
-            config.pixelFormat = (format == .hdr)
-                ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-                : kCVPixelFormatType_32BGRA
             config.capturesAudio = includeSystemAudio
             config.sampleRate = 48000
             config.channelCount = 2
@@ -368,20 +372,25 @@ private final class StreamRecorder: NSObject, SCStreamOutput, SCStreamDelegate, 
         let videoSettings: [String: Any]
         if isHDR || fullQuality {
             let usualQuality = UserDefaults.standard.bool(forKey: "compactHDR") ? 0.62 : 0.68
+            var compression: [String: Any] = [
+                AVVideoQualityKey: fullQuality ? 1.0 : usualQuality,
+                AVVideoAllowFrameReorderingKey: true,
+                AVVideoMaxKeyFrameIntervalKey: 120,
+                AVVideoExpectedSourceFrameRateKey: fullQuality ? 60 : 30,
+                AVVideoProfileLevelKey: (isHDR ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) as String,
+            ]
+            if isHDR {
+                compression[kVTCompressionPropertyKey_HDRMetadataInsertionMode as String] =
+                    kVTHDRMetadataInsertionMode_RequestSDRRangePreservation
+            }
             videoSettings = [
                 AVVideoCodecKey: AVVideoCodecType.hevc,
                 AVVideoWidthKey: width,
                 AVVideoHeightKey: height,
-                AVVideoCompressionPropertiesKey: [
-                    AVVideoQualityKey: fullQuality ? 1.0 : usualQuality,
-                    AVVideoAllowFrameReorderingKey: true,
-                    AVVideoMaxKeyFrameIntervalKey: 120,
-                    AVVideoExpectedSourceFrameRateKey: fullQuality ? 60 : 30,
-                    AVVideoProfileLevelKey: (isHDR ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) as String,
-                ],
+                AVVideoCompressionPropertiesKey: compression,
                 AVVideoColorPropertiesKey: [
                     AVVideoColorPrimariesKey: isHDR ? AVVideoColorPrimaries_ITU_R_2020 : AVVideoColorPrimaries_ITU_R_709_2,
-                    AVVideoTransferFunctionKey: isHDR ? AVVideoTransferFunction_ITU_R_2100_HLG : AVVideoTransferFunction_ITU_R_709_2,
+                    AVVideoTransferFunctionKey: isHDR ? AVVideoTransferFunction_SMPTE_ST_2084_PQ : AVVideoTransferFunction_ITU_R_709_2,
                     AVVideoYCbCrMatrixKey: isHDR ? AVVideoYCbCrMatrix_ITU_R_2020 : AVVideoYCbCrMatrix_ITU_R_709_2,
                 ],
             ]

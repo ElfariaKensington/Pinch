@@ -614,7 +614,12 @@ import ScreenCaptureKit
         start: CMTime(seconds: 0.5, preferredTimescale: 600),
         duration: CMTime(seconds: 1.5, preferredTimescale: 600)))
     let duration = try await AVURLAsset(url: url).load(.duration)
-    print("Trimmed duration", duration.seconds)
+    let trimmedTrack = try await AVURLAsset(url: url).loadTracks(withMediaType: .video)[0]
+    let description = try await trimmedTrack.load(.formatDescriptions)[0]
+    let transfer = CMFormatDescriptionGetExtension(
+      description, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+    precondition(transfer == AVVideoTransferFunction_SMPTE_ST_2084_PQ)
+    print("Trimmed HDR10 duration", duration.seconds)
     precondition(abs(duration.seconds - 1.5) < 0.1)
     let show = Task { @MainActor in await delegate.thumbnail.show(url, on: screen) }
     try await Task.sleep(for: .milliseconds(150))

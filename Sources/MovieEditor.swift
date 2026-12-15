@@ -108,6 +108,7 @@ enum MovieTrim {
       player.topAnchor.constraint(equalTo: body.topAnchor, constant: 40),
       player.bottomAnchor.constraint(equalTo: body.bottomAnchor, constant: -6),
     ])
+    player.preferredDisplayDynamicRange = .high
     player.controlsStyle = .floating
     player.showsSharingServiceButton = true
     let item = AVPlayerItem(url: url)

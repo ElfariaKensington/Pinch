@@ -55,7 +55,7 @@ Select one of the three recording tools and open **Options**.
 
 Full Quality works in SDR and HDR. It bypasses the resolution cap and requests the highest HEVC encoder quality. It can create much larger files and does not guarantee mathematically lossless video. Switching it off restores the earlier resolution and compression settings. The encoder rounds dimensions down to even pixel counts. Frame rate depends on screen changes and device capacity.
 
-HDR movies use HEVC Main 10 with BT.2020 HLG. Regular SDR uses H.264 at a target of 7.5 Mbps. Full Quality SDR uses HEVC with BT.709. Movies use MP4 and include the pointer. Enabled audio uses AAC. The writer has a single audio input, so use one audio source at a time for predictable results. With audio disabled, a static final interval can be shorter in the movie than on screen.
+Pinch records HDR10 video in HEVC Main 10 with BT.2020 primaries and PQ transfer. It preserves highlights above SDR white and requests metadata that keeps SDR content at its reference brightness. Regular SDR uses H.264 at a target of 7.5 Mbps. Full Quality SDR uses HEVC with BT.709. Movies use MP4 and include the pointer. Enabled audio uses AAC. The writer has a single audio input, so use one audio source at a time for predictable results. With audio disabled, a static final interval can be shorter in the movie than on screen.
 
 ## Select and capture
 
