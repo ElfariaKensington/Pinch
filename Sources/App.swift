@@ -113,8 +113,8 @@ private final class Surface {
   var recorder: RecordingSession?
   var waiting: Task<Void, Never>?
   var busy = false
-  private var shortcutRetry: Timer?
-  var bound = false
+  private var shortcutRefresh: Timer?
+  private var bound = false
   var stopping = false
   // A Service owns its target and output. Keep the toolbar's last mode intact.
   struct Shortcut {
@@ -160,17 +160,29 @@ private final class Surface {
   }
   var command: String { isVideo ? "movieAction" : "imageAction" }
 
-  func bindShortcut() {
-    guard !bound else { return }
-    bound = hotkeys.bind(1, kVK_ANSI_5, cmdKey | shiftKey)
-    prefs.set(bound ? getpid() : 0, forKey: "boundPID")
-    if bound {
-      shortcutRetry?.invalidate()
-      shortcutRetry = nil
-    } else if shortcutRetry == nil {
-      shortcutRetry = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-        DispatchQueue.main.async { self?.bindShortcut() }
-      }
+  // Services menu handling depends on the foreground app. Also bind the
+  // user's enabled assignments directly while Pinch is running.
+  private func refreshShortcuts() {
+    if !bound {
+      bound = hotkeys.bind(1, kVK_ANSI_5, cmdKey | shiftKey, exclusive: true)
+      prefs.set(bound ? getpid() : 0, forKey: "boundPID")
+    }
+    guard let bundleID = Bundle.main.bundleIdentifier,
+      let services = Bundle.main.infoDictionary?["NSServices"] as? [[String: Any]]
+    else { return }
+    let settings = prefs.persistentDomain(forName: "pbs")?["NSServicesStatus"]
+    let bindings = ServiceBinding.configured(
+      bundleID: bundleID, services: services, status: settings as? [String: [String: Any]] ?? [:])
+    hotkeys.updateServices(bindings)
+  }
+
+  func handleHotKey(_ id: UInt32) {
+    switch id {
+    case 1: toggle()
+    case 2: stop()
+    default:
+      guard let binding = hotkeys.services[id], let shortcut = Shortcut(binding.action) else { return }
+      perform(shortcut, at: NSEvent.mouseLocation)
     }
   }
 
@@ -179,12 +191,15 @@ private final class Surface {
       "hdr": true, "kind": 5, "remember": true,
       "thumbnail": true,
     ])
-    hotkeys.pressed = { [weak self] id in
-      guard let self else { return }
-      if id == 2 { self.stop() } else { self.toggle() }
-    }
+    hotkeys.pressed = { [weak self] id in self?.handleHotKey(id) }
     NSApp.servicesProvider = self
-    bindShortcut()
+    refreshShortcuts()
+    // The Services preferences belong to a different process. Recheck for
+    // edits and keyboard layout changes, and retry keys that were occupied.
+    shortcutRefresh = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+      DispatchQueue.main.async { self?.refreshShortcuts() }
+    }
+    shortcutRefresh?.tolerance = 0.25
     prefs.set(CGPreflightScreenCaptureAccess(), forKey: "screenAccessAtLaunch")
     prefs.synchronize()
     idle()
@@ -198,6 +213,10 @@ private final class Surface {
     let normalLaunch =
       notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? true
     if normalLaunch && !CommandLine.arguments.contains("--background") { toggle() }
+  }
+
+  func applicationWillTerminate(_ notification: Notification) {
+    shortcutRefresh?.invalidate()
   }
 
   @objc(openPinchMode:userData:error:)

@@ -15,6 +15,15 @@ To restore the previous shortcut, quit Pinch and run **Restore.command**. This a
 
 ## Assign shortcuts to individual modes
 
+Pinch includes four default screenshot shortcuts.
+
+| Destination | Screen | Region |
+|---|---|---|
+| Clipboard | ⌘⇧3 | ⌘⇧4 |
+| Disk | ⌃⌘⇧3 | ⌃⌘⇧4 |
+
+Custom assignments take priority. If macOS already uses a combination, disable that combination under **Keyboard Shortcuts → Screenshots** or choose another key for Pinch.
+
 Open **System Settings → Keyboard → Keyboard Shortcuts → Services**. Under **General**, enable the **Pinch** actions you want. Double-click each shortcut field to assign an unused key combination.
 
 | Action | Screen | Window | Region |
@@ -31,7 +40,7 @@ Each name starts with **Pinch** and ends with the target in parentheses, such as
 
 These shortcuts skip the toolbar and its timer. Disk actions use your selected folder or the Desktop by default. Clipboard actions leave no file. The shortcut determines the destination even when you hold Control.
 
-**⇧⌘5** opens the regular toolbar with your saved mode, timer and **Save to** setting. During a recording, press **⇧⌘5** or **⌃⌘Esc** to stop. Services shortcuts depend on the foreground app supporting macOS Services.
+**⇧⌘5** opens the regular toolbar with your saved mode, timer and **Save to** setting. During a recording, press **⇧⌘5** or **⌃⌘Esc** to stop. While Pinch is running, it registers enabled Services shortcuts globally, including in apps without a Services menu. Allow a few seconds after editing an assignment.
 
 ## Choose a recording mode
 

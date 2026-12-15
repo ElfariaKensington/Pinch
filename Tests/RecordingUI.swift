@@ -27,6 +27,90 @@ import ScreenCaptureKit
     try await Task.sleep(for: .seconds(30))
   }
 
+  @MainActor static func testServiceKeys(_ delegate: App, services: [[String: Any]]) async throws {
+    let bundle = "example.test"
+    func name(_ action: String) -> String {
+      let service = services.first { $0["NSUserData"] as? String == action }!
+      let title = (service["NSMenuItem"] as! [String: String])["default"]!
+      return "\(bundle) - \(title) - openPinchMode"
+    }
+    let fresh = ServiceBinding.configured(bundleID: bundle, services: services, status: [:])
+    let defaults = Dictionary(uniqueKeysWithValues: fresh.values.map { ($0.action, $0.key) })
+    let copy = cmdKey | shiftKey
+    let disk = copy | controlKey
+    precondition(defaults == [
+      "clipboard:0": ServiceKey(code: kVK_ANSI_3, modifiers: copy),
+      "clipboard:2": ServiceKey(code: kVK_ANSI_4, modifiers: copy),
+      "disk:0": ServiceKey(code: kVK_ANSI_3, modifiers: disk),
+      "disk:2": ServiceKey(code: kVK_ANSI_4, modifiers: disk),
+    ])
+    let overridden = ServiceBinding.configured(
+      bundleID: bundle, services: services,
+      status: [name("clipboard:1"): ["key_equivalent": "@^$3"]],
+      resolve: { $0 == "3" ? kVK_ANSI_3 : nil })
+    precondition(overridden.count == 4)
+    precondition(overridden.values.first { $0.key == defaults["disk:0"] }?.action == "clipboard:1")
+    print("Verified built-in screen and region shortcuts and custom assignment priority.")
+    let region = name("clipboard:2")
+    let screen = name("disk:0")
+    var status: [String: [String: Any]] = [
+      name("clipboard:0"): ["key_equivalent": ""],
+      name("disk:2"): ["presentation_modes": ["ServicesMenu": false]],
+      region: ["key_equivalent": "@^$~\u{f716}"],
+      screen: ["key_equivalent": "@^$~\u{f717}"],
+      name("disk:1"): ["key_equivalent": "@$4", "presentation_modes": ["ServicesMenu": false]],
+      name("3"): ["key_equivalent": "a"],
+      name("4"): ["key_equivalent": "@$5"],
+      "\(bundle) - Old name - openPinchMode": ["key_equivalent": "@$3"],
+    ]
+    func bindings() -> [UInt32: ServiceBinding] {
+      ServiceBinding.configured(bundleID: bundle, services: services, status: status)
+    }
+    let keys = delegate.hotkeys
+    defer {
+      keys.updateServices([:])
+      keys.pressed = nil
+      delegate.hide()
+    }
+    let first = bindings()
+    precondition(first.count == 2)
+    keys.updateServices(first)
+    precondition(keys.services == first)
+    guard let id = first.first(where: { $0.value.action == "clipboard:2" })?.key else {
+      throw Problem("The clipboard region shortcut was not registered.")
+    }
+    precondition(first[id]?.key.code == kVK_F19)
+    status[region] = ["key_equivalent": "@^$~\u{f717}"]
+    status[screen] = ["key_equivalent": "@^$~\u{f716}"]
+    keys.updateServices(bindings())
+    precondition(keys.services.count == 2 && keys.services[id]?.key.code == kVK_F20)
+    precondition(keys.services[id]?.key.modifiers == (cmdKey | controlKey | shiftKey | optionKey))
+    // Send a Carbon event only to this test process, without posting global keystrokes.
+    keys.pressed = { [weak delegate] id in delegate?.handleHotKey(id) }
+    var event: EventRef?
+    let made = CreateEvent(
+      nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed), GetCurrentEventTime(),
+      EventAttributes(kEventAttributeNone), &event)
+    guard made == noErr, let event else { throw Problem("Could not create a hot key event") }
+    defer { ReleaseEvent(event) }
+    var identifier = EventHotKeyID(signature: 0x504E_4348, id: id)
+    let attached = SetEventParameter(
+      event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+      MemoryLayout<EventHotKeyID>.size, &identifier)
+    precondition(attached == noErr)
+    let dispatched = SendEventToEventTarget(event, GetApplicationEventTarget())
+    precondition(dispatched == noErr)
+    try await Task.sleep(for: .milliseconds(120))
+    precondition(NSApp.windows.contains {
+      $0.isVisible && ($0 as? SelectionPanel)?.selection.kind == 2
+    })
+    precondition(!NSApp.windows.contains { $0.isVisible && $0.contentView is Toolbar })
+    delegate.hide()
+    keys.updateServices([:])
+    precondition(keys.services.isEmpty)
+    print("Verified global shortcut registration, swap, Carbon dispatch and removal.")
+  }
+
   @MainActor static func testDestinations(_ delegate: App, directory: URL) async throws {
     let fixture = Process()
     fixture.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
@@ -468,6 +552,7 @@ import ScreenCaptureKit
     window.orderBack(nil)
     try await Task.sleep(for: .milliseconds(250))
     let screen = window.screen!
+    try await testServiceKeys(delegate, services: services)
     try await testDestinations(delegate, directory: url.deletingLastPathComponent())
     let recorder = try RecordingSession(destination: url)
     guard
