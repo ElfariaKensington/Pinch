@@ -54,11 +54,11 @@ final class SelectionPanel: FloatingPanel {
   let id: CGWindowID
   let frame: CGRect
 
-  static func pick(at point: CGPoint, below panel: NSWindow) -> WindowHit? {
+  static func pick(at point: CGPoint, below panel: NSWindow? = nil) -> WindowHit? {
     guard let primary = NSScreen.screens.first else { return nil }
-    var below = panel.windowNumber
+    var below = panel?.windowNumber ?? 0
     var visited = Set<Int>()
-    while below > 0 {
+    while below >= 0 {
       let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: below)
       guard number > 0, visited.insert(number).inserted, let id = CGWindowID(exactly: number)
       else { return nil }
@@ -116,25 +116,36 @@ private final class Surface {
   private var shortcutRetry: Timer?
   var bound = false
   var stopping = false
-  enum ScreenshotDestination: String {
-    case clipboard, disk
+  // A Service owns its target and output. Keep the toolbar's last mode intact.
+  struct Shortcut {
+    var mode: Int
+    let copy: Bool
+
+    init?(_ value: String?) {
+      guard let value else { return nil }
+      let fields = value.split(separator: ":", omittingEmptySubsequences: false)
+      guard let target = fields.last, target.count == 1, let number = Int(target) else { return nil }
+      switch (fields.count, number) {
+      case (1, 3...5): copy = false
+      case (2, 0...2) where fields[0] == "clipboard" || fields[0] == "disk":
+        copy = fields[0] == "clipboard"
+      default: return nil
+      }
+      mode = number
+    }
   }
 
-  // A Services destination lives only for the current screenshot selection.
-  var shortcutDestination: ScreenshotDestination?
+  private var selectionShortcut: Shortcut?
   var screenshotPasteboard = NSPasteboard.general
 
-  func shouldCopyScreenshot(control: Bool) -> Bool {
-    guard !isVideo else { return false }
-    if let shortcutDestination { return shortcutDestination == .clipboard }
-    return control || prefs.string(forKey: "imageAction") == "copy"
-  }
-
   var kind: Int {
-    get { prefs.integer(forKey: "kind") }
+    get { selectionShortcut?.mode ?? prefs.integer(forKey: "kind") }
     set {
-      if newValue >= 3 { shortcutDestination = nil }
-      prefs.set(newValue, forKey: "kind")
+      if selectionShortcut != nil {
+        selectionShortcut?.mode = newValue
+      } else {
+        prefs.set(newValue, forKey: "kind")
+      }
       refresh()
     }
   }
@@ -189,55 +200,56 @@ private final class Surface {
     if normalLaunch && !CommandLine.arguments.contains("--background") { toggle() }
   }
 
-  // No pasteboard input is required. Each Services entry opens its own mode
-  // without committing a capture, stopping a recording, or skipping a timer.
   @objc(openPinchMode:userData:error:)
   func openPinchMode(
     _ pasteboard: NSPasteboard, userData: String?,
     error: AutoreleasingUnsafeMutablePointer<NSString?>?
   ) {
-    guard let userData else { return }
-    let fields = userData.split(separator: ":", omittingEmptySubsequences: false)
-    guard let value = fields.last, let mode = Int(value), Toolbar.labels.indices.contains(mode)
-    else { return }
-    let destination: ScreenshotDestination?
-    if fields.count == 1 {
-      guard mode >= 3 else { return }
-      destination = nil
-    } else {
-      guard fields.count == 2, mode < 3,
-        let choice = ScreenshotDestination(rawValue: String(fields[0]))
-      else { return }
-      destination = choice
-    }
+    guard let shortcut = Shortcut(userData) else { return }
+    perform(shortcut, at: NSEvent.mouseLocation, error: error)
+  }
+
+  func perform(
+    _ shortcut: Shortcut, at point: CGPoint,
+    error: AutoreleasingUnsafeMutablePointer<NSString?>? = nil
+  ) {
     guard recorder == nil, waiting == nil, !busy, !stopping, NSApp.modalWindow == nil else {
       return
     }
-    if let panel = barWindow, panel.isVisible, panel.isOnActiveSpace, !NSApp.isHidden {
-      shortcutDestination = destination
-      kind = mode
-      NSApp.activate()
-      current?.panel.makeKey()
-    } else {
-      prefs.set(mode, forKey: "kind")
-      show(destination: destination)
+    if shortcut.mode % 3 == 2 {
+      show(shortcut: shortcut)
+      return
     }
+    guard canCapture(), let screen = NSScreen.screens.first(where: { $0.frame.contains(point) })
+    else { return }
+    var windowID: CGWindowID?
+    if shortcut.mode % 3 == 1 {
+      guard let hit = WindowHit.pick(at: point) else {
+        error?.pointee = "Move the pointer over a window and try again."
+        NSSound.beep()
+        return
+      }
+      windowID = hit.id
+    }
+    thumbnail.close()
+    startCapture(screen: screen, region: nil, windowID: windowID, shortcut: shortcut)
   }
+
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
     guard NSApp.modalWindow == nil else { return false }
-    if recorder == nil && waiting == nil && !busy && barWindow?.isVisible != true { show() }
+    if recorder == nil && waiting == nil && !busy && surfaces.isEmpty { show() }
     return true
   }
   func applicationDidChangeScreenParameters(_ notification: Notification) {
-    guard bar != nil else { return }
+    guard !surfaces.isEmpty else { return }
     let frames = NSScreen.screens.map { $0.frame }
     if frames != surfaces.map({ $0.panel.frame }) {
-      show(destination: shortcutDestination)
+      show(shortcut: selectionShortcut)
     }
   }
   @objc private func dismissSelection(_ notification: Notification) {
-    if bar != nil { hide(restoreFocus: false) }
+    if !surfaces.isEmpty { hide(restoreFocus: false) }
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     if recorder != nil {
@@ -281,10 +293,9 @@ private final class Surface {
       cancelTimer()
     } else if recorder != nil {
       stop()
-    } else if let panel = barWindow,
-      !NSApp.isHidden && panel.isVisible && panel.isOnActiveSpace
-        && panel.occlusionState.contains(.visible)
-    {
+    } else if !NSApp.isHidden && surfaces.contains(where: {
+      $0.panel.isVisible && $0.panel.isOnActiveSpace
+    }) {
       hide()
     } else if !busy {
       show()
@@ -292,7 +303,7 @@ private final class Surface {
   }
   private func monitorSelectionKeys() {
     monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      guard let self, self.barWindow?.isVisible == true, NSApp.modalWindow == nil else {
+      guard let self, !self.surfaces.isEmpty, NSApp.modalWindow == nil else {
         return event
       }
       if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
@@ -318,39 +329,34 @@ private final class Surface {
       case 124: self.current?.view.nudge(dx: step, dy: 0)
       case 125: self.current?.view.nudge(dx: 0, dy: -step)
       case 126: self.current?.view.nudge(dx: 0, dy: step)
-      case 48: self.kind = (self.kind + (event.modifierFlags.contains(.shift) ? 5 : 1)) % 6
+      case 48 where self.selectionShortcut == nil:
+        self.kind = (self.kind + (event.modifierFlags.contains(.shift) ? 5 : 1)) % 6
       default: return event
       }
       return nil
     }
   }
 
-  func show(destination: ScreenshotDestination? = nil) {
-    if bar != nil { hide() }
-    guard CGPreflightScreenCaptureAccess() else {
-      permission(destination: destination)
-      return
-    }
+  func show(shortcut: Shortcut? = nil) {
+    if !surfaces.isEmpty { hide() }
+    guard canCapture() else { return }
     if NSApp.isHidden { NSApp.unhideWithoutActivation() }
     guard
       let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) })
         ?? NSScreen.main
     else { return }
-    shortcutDestination = destination
+    selectionShortcut = shortcut
     thumbnail.close()
     previousApp = NSWorkspace.shared.frontmostApplication
-    let toolbar = Toolbar(kind: kind, hdr: hdr)
-    toolbar.run = { [weak self] in self?.begin() }
-    toolbar.dismiss = { [weak self] in self?.hide() }
-    toolbar.choose = { [weak self] in self?.kind = $0 }
-    toolbar.menuProvider = { [weak self] in self?.options() ?? NSMenu() }
-    bar = toolbar
     for s in NSScreen.screens {
       let layer = Surface(s)
       let view = layer.view
       let saved = NSRectFromString(prefs.string(forKey: "region.\(s.displayID)") ?? "")
       let bounds = view.bounds
-      if prefs.bool(forKey: "remember"), saved.width >= 16, saved.height >= 16,
+      view.captureOnRelease = shortcut != nil
+      if shortcut != nil {
+        view.selection = .zero
+      } else if prefs.bool(forKey: "remember"), saved.width >= 16, saved.height >= 16,
         bounds.contains(saved)
       {
         view.selection = saved
@@ -360,7 +366,7 @@ private final class Surface {
       view.onChange = { [weak self, weak layer] _ in self?.current = layer }
       view.onCommit = { [weak layer] rect in
         guard let layer else { return }
-        if prefs.bool(forKey: "remember"), rect.width >= 16, rect.height >= 16 {
+        if shortcut == nil && prefs.bool(forKey: "remember"), rect.width >= 16, rect.height >= 16 {
           prefs.set(NSStringFromRect(rect), forKey: "region.\(layer.screen.displayID)")
         }
       }
@@ -383,6 +389,20 @@ private final class Surface {
       layer.panel.orderFrontRegardless()
       view.glass?.attach(to: s)
     }
+    if shortcut == nil { showToolbar(on: screen) }
+    monitorSelectionKeys()
+    NSApp.activate()
+    current?.panel.makeKey()
+    refresh()
+  }
+
+  private func showToolbar(on screen: NSScreen) {
+    let toolbar = Toolbar(kind: kind, hdr: hdr)
+    toolbar.run = { [weak self] in self?.begin() }
+    toolbar.dismiss = { [weak self] in self?.hide() }
+    toolbar.choose = { [weak self] in self?.kind = $0 }
+    toolbar.menuProvider = { [weak self] in self?.options() ?? NSMenu() }
+    bar = toolbar
     let size = toolbar.frame.size
     let y = max(screen.frame.minY + 36, screen.visibleFrame.minY + 40)
     let rect = CGRect(
@@ -393,15 +413,11 @@ private final class Surface {
     panel.contentView = toolbar
     panel.isMovableByWindowBackground = true
     barWindow = panel
-    monitorSelectionKeys()
     panel.orderFrontRegardless()
-    NSApp.activate()
-    current?.panel.makeKey()
-    refresh()
   }
+
   func refresh() {
-    let title = shortcutDestination.map { $0 == .clipboard ? "Copy" : "Save" }
-    bar?.update(kind, hdr, screenshotTitle: title)
+    bar?.update(kind, hdr)
     for layer in surfaces { layer.view.kind = kind }
     if kind % 3 == 1 {
       updateHover()
@@ -450,7 +466,7 @@ private final class Surface {
   func hide(restoreFocus: Bool = true) {
     if let monitor { NSEvent.removeMonitor(monitor) }
     monitor = nil
-    shortcutDestination = nil
+    selectionShortcut = nil
     stopWindowTracking()
     barWindow?.orderOut(nil)
     barWindow = nil
@@ -476,16 +492,16 @@ private final class Surface {
     alert.informativeText = error.localizedDescription
     alert.runModal()
   }
-  func permission(destination: ScreenshotDestination? = nil) {
+  private func canCapture() -> Bool {
+    if CGPreflightScreenCaptureAccess() { return true }
     hide()
     if CGRequestScreenCaptureAccess() {
-      if CGPreflightScreenCaptureAccess() {
-        prefs.set(true, forKey: "screenAccessAtLaunch")
-        show(destination: destination)
-      } else {
+      guard CGPreflightScreenCaptureAccess() else {
         alert(Problem("Reopen Pinch to finish enabling screen access."))
+        return false
       }
-      return
+      prefs.set(true, forKey: "screenAccessAtLaunch")
+      return true
     }
     let dialog = NSAlert()
     dialog.messageText = "Allow Pinch to capture your screen"
@@ -499,6 +515,7 @@ private final class Surface {
         URL(
           string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
     }
+    return false
   }
   func cancelTimer() {
     waiting?.cancel()
@@ -506,32 +523,34 @@ private final class Surface {
     idle()
   }
   func begin() {
-    guard !busy, let layer = current else { return }
-    guard CGPreflightScreenCaptureAccess() else {
-      permission(destination: shortcutDestination)
-      return
-    }
+    guard !busy, let layer = current, canCapture() else { return }
     if kind % 3 == 1 && selectedWindowID == nil {
       NSSound.beep()
       updateHover()
       return
     }
     let screen = layer.screen
-    let rect = layer.view.selection.integral
+    let rect = layer.view.backingAlignedRect(layer.view.selection, options: .alignAllEdgesNearest)
     if kind % 3 == 2 && (rect.width < 8 || rect.height < 8) {
       NSSound.beep()
       return
     }
-    let crop =
-      kind % 3 == 2
-      ? CGRect(
-        x: rect.minX, y: layer.view.bounds.height - rect.maxY, width: rect.width,
-        height: rect.height) : nil
-    let windowID = kind % 3 == 1 ? selectedWindowID : nil
-    let copy = shouldCopyScreenshot(control: NSEvent.modifierFlags.contains(.control))
-    let shadow = prefs.bool(forKey: "shadow") != NSEvent.modifierFlags.contains(.option)
-    hide()
-    let delay = prefs.integer(forKey: "delay")
+    startCapture(
+      screen: screen, region: kind % 3 == 2 ? rect : nil,
+      windowID: kind % 3 == 1 ? selectedWindowID : nil, shortcut: selectionShortcut)
+  }
+
+  private func startCapture(
+    screen: NSScreen, region: CGRect?, windowID: CGWindowID?, shortcut: Shortcut?
+  ) {
+    let video = (shortcut?.mode ?? kind) >= 3
+    let flags = shortcut == nil ? NSEvent.modifierFlags : []
+    let copy = shortcut?.copy
+      ?? (flags.contains(.control) || prefs.string(forKey: "imageAction") == "copy")
+    let shadow = prefs.bool(forKey: "shadow") != flags.contains(.option)
+    let delay = shortcut == nil ? prefs.integer(forKey: "delay") : 0
+    let hadSelection = !surfaces.isEmpty
+    if hadSelection { hide() }
     waiting = Task { [self] in
       if delay > 0 {
         showStatus(countdown: true)
@@ -546,19 +565,19 @@ private final class Surface {
       idle()
       defer { busy = false }
       do {
-        let mic = isVideo ? prefs.string(forKey: "mic") : nil
+        let mic = video ? prefs.string(forKey: "mic") : nil
         if mic != nil && AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
           guard await AVCaptureDevice.requestAccess(for: .audio) else {
             throw Problem(
               "Allow microphone access in Privacy & Security or select None under Microphone.")
           }
         }
-        try await Task.sleep(for: .milliseconds(110))
-        if isVideo {
+        if hadSelection { try await Task.sleep(for: .milliseconds(110)) }
+        if video {
           let recording = try RecordingSession(destination: destination(ext: "mp4"))
           guard
             try await recording.start(
-              screen: screen, region: crop == nil ? nil : rect, windowID: windowID,
+              screen: screen, region: region, windowID: windowID,
               hdr: hdr, audio: prefs.bool(forKey: "system"), mic: mic,
               clicks: prefs.bool(forKey: "clicks")
             )
@@ -578,6 +597,9 @@ private final class Surface {
           } else {
             guard let display = list.displays.first(where: { $0.displayID == screen.displayID })
             else { throw Problem("The display was disconnected.") }
+            let crop = region.map {
+              CGRect(x: $0.minX, y: screen.frame.height - $0.maxY, width: $0.width, height: $0.height)
+            }
             target = Target(
               display: display, crop: crop, scale: screen.backingScaleFactor,
               excluding: list.applications.filter { $0.processID == getpid() })
@@ -606,7 +628,7 @@ private final class Surface {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss.SSS"
-    let name = (isVideo ? "Screen Recording " : "Screenshot ") + formatter.string(from: Date())
+    let name = (ext == "mp4" ? "Screen Recording " : "Screenshot ") + formatter.string(from: Date())
     return folder.appendingPathComponent(name).appendingPathExtension(ext)
   }
   func stop() {
@@ -628,7 +650,8 @@ private final class Surface {
     }
   }
   func deliver(_ url: URL, _ screen: NSScreen, preview: NSImage? = nil) async {
-    if prefs.string(forKey: command) == "open" {
+    let actionKey = url.pathExtension == "mp4" ? "movieAction" : "imageAction"
+    if prefs.string(forKey: actionKey) == "open" {
       NSWorkspace.shared.open(url)
     } else if prefs.bool(forKey: "thumbnail") {
       await thumbnail.show(url, on: screen, preview: preview)

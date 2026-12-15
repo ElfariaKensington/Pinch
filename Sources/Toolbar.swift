@@ -202,12 +202,12 @@ final class Toolbar: NSVisualEffectView {
     update(kind, hdr)
   }
   required init?(coder: NSCoder) { fatalError() }
-  func update(_ kind: Int, _ hdr: Bool, screenshotTitle: String? = nil) {
+  func update(_ kind: Int, _ hdr: Bool) {
     for (i, b) in buttons.enumerated() {
       b.selected = i == kind
       b.setAccessibilityValue(i == kind ? "Selected" : "")
     }
-    primary.text = kind >= 3 ? "Record" : (screenshotTitle ?? "Capture")
+    primary.text = kind >= 3 ? "Record" : "Capture"
     primary.hdr = hdr
     primary.setAccessibilityLabel(primary.text + (hdr ? " in HDR" : ""))
     let width: CGFloat = (hdr ? 119 : 77) + (kind < 3 ? 6 : 0)

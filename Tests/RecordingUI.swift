@@ -69,71 +69,138 @@ import ScreenCaptureKit
     prefs.set(false, forKey: "thumbnail")
     prefs.set(false, forKey: "hdr")
     prefs.set(StillFormat.png.rawValue, forKey: "format")
-    prefs.set(0, forKey: "delay")
-    for copy in [true, false] {
-      let savedAction = copy ? "open" : "copy"
-      prefs.set(savedAction, forKey: "imageAction")
-      let count = board.changeCount
-      delegate.openPinchMode(board, userData: copy ? "clipboard:1" : "disk:1", error: nil)
-      guard
-        let panel = NSApp.windows.compactMap({ $0 as? SelectionPanel }).first(where: {
-          $0.isVisible && $0.frame.contains(overlap)
-        })
-      else { throw Problem("No panel above the test windows") }
-      for mode in [4, 1] {
-        if mode == 4 {
-          delegate.kind = mode
-        } else {
-          delegate.openPinchMode(board, userData: copy ? "clipboard:1" : "disk:1", error: nil)
-        }
-        send(.mouseMoved, exposed, to: panel)
-        precondition(delegate.selectedWindowID == rear.windowID, "Exposed rear window")
-        send(.mouseMoved, overlap, to: panel)
-        precondition(delegate.selectedWindowID == front.windowID, "Frontmost window")
-        let box = CGRect(
-          x: front.frame.minX, y: top - front.frame.maxY,
-          width: front.frame.width, height: front.frame.height)
-        precondition(panel.selection.hovered == panel.convertFromScreen(box))
-      }
-      // Press on the other window without an intervening mouseMoved event.
-      let click = copy ? exposed : overlap
-      send(.mouseMoved, copy ? overlap : exposed, to: panel)
-      send(.leftMouseDown, click, to: panel)
-      let chosen = copy ? rear.windowID : front.windowID
-      precondition(delegate.selectedWindowID == chosen)
-      try await Task.sleep(for: .milliseconds(160))
-      precondition(delegate.selectedWindowID == chosen)
-      send(.leftMouseUp, click, to: panel)
-      precondition(delegate.shortcutDestination == nil)
+    prefs.set(10, forKey: "delay")
+    prefs.set(2, forKey: "kind")
+    let savedMode = delegate.kind
+    func assertNoToolbar() {
+      precondition(!NSApp.windows.contains { $0.isVisible && $0.contentView is Toolbar })
+    }
+    func picker(_ id: String) throws -> SelectionPanel {
+      delegate.openPinchMode(board, userData: id, error: nil)
+      assertNoToolbar()
+      guard let panel = NSApp.windows.compactMap({ $0 as? SelectionPanel }).first(where: {
+        $0.isVisible && $0.frame.contains(overlap)
+      }) else { throw Problem("No quick region picker") }
+      precondition(panel.selection.selection.isEmpty)
+      return panel
+    }
+    func key(_ code: Int, in panel: SelectionPanel) {
+      let key = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: [],
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+        context: nil, characters: "", charactersIgnoringModifiers: "",
+        isARepeat: false, keyCode: UInt16(code))!
+      NSApp.sendEvent(key)
+    }
+    func drag(_ point: CGPoint, in panel: SelectionPanel) {
+      let end = CGPoint(x: point.x + 60, y: point.y + 52)
+      send(.leftMouseDown, point, to: panel)
+      send(.leftMouseDragged, end, to: panel)
+      precondition(delegate.waiting == nil && panel.isVisible)
+      send(.leftMouseUp, end, to: panel)
+    }
+    func waitForCapture() async throws {
+      assertNoToolbar()
+      precondition(!NSApp.windows.contains { $0.isVisible && $0 is SelectionPanel })
       for _ in 0..<200 {
         if delegate.waiting == nil && !delegate.busy { break }
         try await Task.sleep(for: .milliseconds(25))
       }
-      precondition(delegate.waiting == nil && !delegate.busy)
-      let files = try FileManager.default.contentsOfDirectory(
-        at: directory, includingPropertiesForKeys: nil
-      )
-      .filter { $0.pathExtension == "png" }
-      let captured: NSImage?
-      if copy {
-        precondition(board.changeCount != count && files.isEmpty)
-        captured = NSImage(pasteboard: board)
-      } else {
-        precondition(board.changeCount == count && files.count == 1)
-        captured = NSImage(contentsOf: files[0])
-      }
-      // Both windows have the same dimensions. Verify the captured pixels too.
-      guard let data = captured?.tiffRepresentation, let bitmap = NSBitmapImageRep(data: data),
-        let center = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)?
-          .usingColorSpace(.sRGB)
-      else { throw Problem("Could not sample the captured window") }
-      precondition(
-        copy ? center.blueComponent > center.redComponent : center.redComponent > center.blueComponent,
-        "Expected the indigo rear window on the clipboard and the orange front window on disk")
-      precondition(prefs.string(forKey: "imageAction") == savedAction)
+      precondition(delegate.waiting == nil && !delegate.busy && delegate.kind == savedMode)
     }
-    print(
-      "Verified overlap, click-through, press locking and separate clipboard and file captures.")
+    func screenshots() throws -> Set<URL> {
+      let files = try FileManager.default.contentsOfDirectory(
+        at: directory, includingPropertiesForKeys: nil)
+      return Set(files.filter { $0.pathExtension == "png" })
+    }
+    let cancel = try picker("5")
+    key(kVK_Space, in: cancel)
+    precondition(cancel.selection.kind == 4)
+    key(kVK_Escape, in: cancel)
+    precondition(!cancel.isVisible && delegate.waiting == nil && delegate.kind == savedMode)
+    for method in ["space", "window", "region", "screen"] {
+      for copy in [true, false] {
+        let savedAction = copy ? "open" : "copy"
+        prefs.set(savedAction, forKey: "imageAction")
+        let count = board.changeCount
+        let before = try screenshots()
+        let action = copy ? "clipboard" : "disk"
+        let click = copy ? exposed : overlap
+        switch method {
+        case "screen":
+          delegate.openPinchMode(board, userData: action + ":0", error: nil)
+        case "window":
+          delegate.perform(App.Shortcut(action + ":1")!, at: click)
+        case "region":
+          let panel = try picker(action + ":2")
+          drag(click, in: panel)
+        default:
+          let panel = try picker(action + ":2")
+          key(kVK_Space, in: panel)
+          precondition(panel.selection.kind == 1)
+          send(.mouseMoved, exposed, to: panel)
+          precondition(delegate.selectedWindowID == rear.windowID, "Exposed rear window")
+          send(.mouseMoved, overlap, to: panel)
+          precondition(delegate.selectedWindowID == front.windowID, "Frontmost window")
+          let box = CGRect(
+            x: front.frame.minX, y: top - front.frame.maxY,
+            width: front.frame.width, height: front.frame.height)
+          precondition(panel.selection.hovered == panel.convertFromScreen(box))
+          send(.mouseMoved, copy ? overlap : exposed, to: panel)
+          send(.leftMouseDown, click, to: panel)
+          let chosen = copy ? rear.windowID : front.windowID
+          precondition(delegate.selectedWindowID == chosen)
+          try await Task.sleep(for: .milliseconds(160))
+          precondition(delegate.selectedWindowID == chosen)
+          send(.leftMouseUp, click, to: panel)
+        }
+        precondition(delegate.waiting != nil)
+        try await waitForCapture()
+        let files = try screenshots().subtracting(before)
+        let captured: NSImage?
+        if copy {
+          precondition(board.changeCount != count && files.isEmpty)
+          captured = NSImage(pasteboard: board)
+        } else {
+          precondition(board.changeCount == count && files.count == 1)
+          captured = NSImage(contentsOf: files.first!)
+        }
+        guard let data = captured?.tiffRepresentation, let bitmap = NSBitmapImageRep(data: data),
+          let center = bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 2)?
+            .usingColorSpace(.sRGB)
+        else { throw Problem("Could not sample the captured image") }
+        if method == "screen" {
+          precondition(bitmap.pixelsWide > 340 && bitmap.pixelsHigh > 240)
+        } else {
+          precondition(copy ? center.blueComponent > center.redComponent : center.redComponent > center.blueComponent)
+          if method == "region" {
+            let scale = NSScreen.screens[0].backingScaleFactor
+            print("Region", bitmap.pixelsWide, bitmap.pixelsHigh, "at", scale, "from", click)
+            precondition(bitmap.pixelsWide == Int(60 * scale) && bitmap.pixelsHigh == Int(52 * scale))
+          }
+        }
+        precondition(prefs.string(forKey: "imageAction") == savedAction)
+      }
+      print("Verified", method, "captures to clipboard and disk without a toolbar.")
+    }
+    // Check screen and region routing without recording the user's desktop.
+    delegate.openPinchMode(board, userData: "3", error: nil)
+    precondition(delegate.waiting != nil)
+    assertNoToolbar()
+    delegate.cancelTimer()
+    let region = try picker("5")
+    drag(exposed, in: region)
+    precondition(delegate.waiting != nil && !region.isVisible)
+    delegate.cancelTimer()
+    delegate.perform(App.Shortcut("4")!, at: overlap)
+    precondition(delegate.waiting != nil)
+    try await waitForCapture()
+    guard let recording = delegate.recorder else { throw Problem("Window recording failed") }
+    try await Task.sleep(for: .milliseconds(650))
+    delegate.stop()
+    try await waitForCapture()
+    precondition(FileManager.default.fileExists(atPath: recording.destination.path))
+    print("Verified direct window recording and screen and region recording dispatch.")
   }
 
   @MainActor static func main() async throws {
@@ -266,47 +333,25 @@ import ScreenCaptureKit
       let rows = sorted.indices.filter { sorted[$0].hasPrefix("Pinch — " + group + " (") }
       precondition(rows.count == 3 && rows.last! - rows.first! == 2)
     }
-    let primary = bar.contentView!.subviews.compactMap { $0 as? ToolButton }.first { $0.role == 7 }!
-    for mode in 0...2 {
-      for destination in ["clipboard", "disk"] {
-        let id = "\(destination):\(mode)"
-        let copy = destination == "clipboard"
-        let saved = copy ? "open" : "copy"
-        prefs.set(saved, forKey: "imageAction")
+    for mode in 0...5 {
+      let ids = mode < 3 ? ["clipboard:\(mode)", "disk:\(mode)"] : [String(mode)]
+      for id in ids {
         let index = data.firstIndex(of: id)!
-        let destinationName = copy ? "clipboard" : "disk"
-        precondition(
-          serviceTitles[index] == "Pinch — Capture to \(destinationName) (\(targets[mode]))")
-        delegate.openPinchMode(.general, userData: id, error: nil)
-        precondition(delegate.kind == mode && primary.text == (copy ? "Copy" : "Save"))
-        precondition(delegate.shouldCopyScreenshot(control: false) == copy)
-        precondition(delegate.shouldCopyScreenshot(control: true) == copy)
-        precondition(delegate.options().item(withTitle: "Clipboard")?.state == (copy ? .on : .off))
-        precondition(prefs.string(forKey: "imageAction") == saved)
+        let shortcut = App.Shortcut(id)!
+        let copy = id.hasPrefix("clipboard:")
+        precondition(shortcut.mode == mode && shortcut.copy == copy)
+        let group = mode >= 3 ? "Record to disk" : (copy ? "Capture to clipboard" : "Capture to disk")
+        precondition(serviceTitles[index] == "Pinch — \(group) (\(targets[mode % 3]))")
       }
     }
-    for invalid in ["0", "1", "2", "clipboard:3", "disk:4"] {
-      precondition(!data.contains(invalid))
-      delegate.openPinchMode(.general, userData: invalid, error: nil)
-      precondition(delegate.kind == 2 && delegate.shortcutDestination == .disk)
-    }
-    prefs.removeObject(forKey: "imageAction")
-    for mode in 3...5 {
-      let index = data.firstIndex(of: String(mode))!
-      precondition(serviceTitles[index] == "Pinch — Record to disk (\(targets[mode - 3]))")
-      delegate.openPinchMode(.general, userData: String(mode), error: nil)
-      precondition(delegate.kind == mode && view.kind == mode && panel.isVisible)
-      precondition(delegate.shortcutDestination == nil)
-      precondition(!delegate.shouldCopyScreenshot(control: true))
+    for invalid in ["0", "1", "2", "clipboard:3", "disk:4", "disk:", "99"] {
+      precondition(App.Shortcut(invalid) == nil)
     }
     delegate.busy = true
     delegate.openPinchMode(.general, userData: "clipboard:0", error: nil)
-    precondition(delegate.kind == 5)
+    precondition(delegate.waiting == nil && panel.isVisible && bar.isVisible)
     delegate.busy = false
-    delegate.kind = 2
-    precondition(!delegate.shouldCopyScreenshot(control: false))
-    precondition(delegate.shouldCopyScreenshot(control: true))
-    print("Verified six screenshot and three recording Services, plus ordinary toolbar capture.")
+    print("Verified the nine Services and rejection of invalid and busy requests.")
     func space(_ window: NSWindow, repeatKey: Bool = false, flags: NSEvent.ModifierFlags = []) {
       let key = NSEvent.keyEvent(
         with: .keyDown, location: .zero, modifierFlags: flags,
@@ -323,11 +368,6 @@ import ScreenCaptureKit
       space(bar, repeatKey: true)
       space(bar)
       precondition(delegate.kind == expected && panel.isVisible && delegate.waiting == nil)
-    }
-    for destination in ["clipboard", "disk"] {
-      delegate.openPinchMode(.general, userData: "\(destination):2", error: nil)
-      space(panel)
-      precondition(view.kind == 1 && delegate.shortcutDestination?.rawValue == destination)
     }
     print("Verified Space enters and stays in window mode for screenshots and recordings.")
     var hoverPoints: [CGPoint] = []

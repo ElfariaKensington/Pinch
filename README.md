@@ -25,11 +25,13 @@ Open **System Settings → Keyboard → Keyboard Shortcuts → Services**. Under
 
 Each name starts with **Pinch** and ends with the target in parentheses, such as **Pinch — Capture to disk (Window)**.
 
-The toolbar shows **Copy** or **Save** for these shortcuts. The choice applies to the current screenshot only, even if you hold Control. **Save** uses your last selected folder or the Desktop by default. **Copy** leaves no file. Canceling or switching to recording clears the temporary choice.
+- **Screen** captures or starts recording the display under the pointer immediately.
+- **Window** captures or starts recording the window under the pointer immediately.
+- **Region** shows a crosshair. Drag to select an area and release to capture or start recording. Press Space to select a window with a click, or Escape to cancel.
 
-Open the toolbar with **⇧⌘5** to use your usual **Save to** setting or hold Control to copy.
+These shortcuts skip the toolbar and its timer. Disk actions use your selected folder or the Desktop by default. Clipboard actions leave no file. The shortcut determines the destination even when you hold Control.
 
-A shortcut opens the toolbar with that mode selected. Press Return to confirm or Escape to cancel. Services shortcuts depend on the foreground app supporting macOS Services.
+**⇧⌘5** opens the regular toolbar with your saved mode, timer and **Save to** setting. During a recording, press **⇧⌘5** or **⌃⌘Esc** to stop. Services shortcuts depend on the foreground app supporting macOS Services.
 
 ## Choose a recording mode
 

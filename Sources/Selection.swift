@@ -45,6 +45,7 @@ final class SelectionView: NSView {
 
   var onHover: ((CGPoint) -> Void)?
   var onDetach: (() -> Void)?
+  var captureOnRelease = false
   var onChoose: (() -> Void)?
   var onChange: ((CGRect) -> Void)?
   var onCommit: ((CGRect) -> Void)?
@@ -125,7 +126,7 @@ final class SelectionView: NSView {
     let rect = highlight
     let display = window?.screen ?? NSScreen.main
     outline?.update(
-      rect, in: bounds, dim: isWindow || isRegion,
+      rect, in: bounds, dim: isWindow || (isRegion && (!captureOnRelease || !rect.isEmpty)),
       extended: (display?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1,
       duration: duration)
   }
@@ -246,7 +247,8 @@ final class SelectionView: NSView {
 
   override func mouseUp(with event: NSEvent) {
     let point = localPoint(for: event)
-    let choose = pendingChoice && !isDragging && bounds.contains(point)
+    let choose = (pendingChoice && !isDragging && bounds.contains(point))
+      || (captureOnRelease && isRegion && isDragging && !selection.isEmpty)
     pendingChoice = false
     gesture = nil
     if isDragging { onCommit?(selection) }

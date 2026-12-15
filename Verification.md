@@ -6,7 +6,7 @@ Run the commands from the project root. The build check works without screen acc
 |---|---|
 | `./test.sh` | Type-check the Swift sources for Apple silicon and macOS 26 |
 | `./test.sh outline` | Check edge colors, transparency and sample order over 45 high-contrast positions at 1× and 2×, sample the glow in SDR and HDR, and interrupt window transitions |
-| `./test.sh ui` | Check the three groups of Services entries, Space in screenshot and recording modes, overlapping windows under a click-through overlay, selection on mouse-down, captured pixels on the clipboard and disk, Full Quality settings, live refraction during a continuous drag in both directions, rapid resizes and a minimum-size selection, pointer routing, region movement and resizing, the recording pill, thumbnails and trimming |
+| `./test.sh ui` | Check all nine Services entries, direct screen and window capture, capture on region release, Escape cancellation, window recording without the toolbar, Space in screenshot and recording modes, overlapping windows under a click-through overlay, selection on mouse-down, captured pixels on the clipboard and disk, Full Quality settings, live refraction during a continuous drag in both directions, rapid resizes and a minimum-size selection, pointer routing, region movement and resizing, the recording pill, thumbnails and trimming |
 | `./test.sh live` | Record a generated test window in SDR and HDR, verify native and capped dimensions, inspect codecs and decode all frames |
 | `./test.sh replay /path/to/movie.mp4` | Compare the Smaller File writer against ScreenSnapOverlay on identical decoded HDR frames |
 

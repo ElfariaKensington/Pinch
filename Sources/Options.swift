@@ -6,15 +6,8 @@ extension App {
     let menu = NSMenu()
     let fm = FileManager.default
     let actionKey = command
-    let savedAction = prefs.string(forKey: actionKey)
-    let action: String?
-    switch shortcutDestination {
-    case .clipboard: action = "copy"
-    case .disk: action = savedAction == "open" ? "open" : nil
-    case nil: action = savedAction
-    }
+    let action = prefs.string(forKey: actionKey)
     func selectAction(_ value: String?) {
-      shortcutDestination = nil
       prefs.set(value, forKey: actionKey)
       refresh()
     }
@@ -38,7 +31,6 @@ extension App {
     }
     if !isVideo { menu.add("Clipboard", action == "copy") { selectAction("copy") } }
     menu.add("Other Location…") {
-      let previous = self.shortcutDestination
       self.hide()
       let panel = NSOpenPanel()
       panel.directoryURL = self.folder
@@ -50,10 +42,8 @@ extension App {
       if panel.runModal() == .OK, let url = panel.url {
         prefs.set(url, forKey: "folder")
         prefs.removeObject(forKey: actionKey)
-        self.show()
-      } else {
-        self.show(destination: previous)
       }
+      self.show()
     }
     menu.group("Timer")
     for n in [0, 5, 10] {
