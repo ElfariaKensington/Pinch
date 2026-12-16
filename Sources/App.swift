@@ -12,10 +12,12 @@ extension NSScreen {
 // Keep the whole drag on the selection surface even when the toolbar is key.
 final class SelectionPanel: FloatingPanel {
   let selection: SelectionView
-  init(frame: CGRect) {
+  override var canBecomeKey: Bool { !styleMask.contains(.nonactivatingPanel) }
+
+  init(frame: CGRect, activates: Bool) {
     let bounds = CGRect(origin: .zero, size: frame.size)
     selection = SelectionView(frame: bounds)
-    super.init(frame, activates: true)
+    super.init(frame, activates: activates)
     ignoresMouseEvents = false
     isMovable = false
     isMovableByWindowBackground = false
@@ -90,9 +92,9 @@ private final class Surface {
   let screen: NSScreen
   let panel: SelectionPanel
   let view: SelectionView
-  @MainActor init(_ screen: NSScreen) {
+  @MainActor init(_ screen: NSScreen, activates: Bool) {
     self.screen = screen
-    panel = SelectionPanel(frame: screen.frame)
+    panel = SelectionPanel(frame: screen.frame, activates: activates)
     view = panel.selection
   }
 }
@@ -180,6 +182,9 @@ private final class Surface {
     switch id {
     case 1: toggle()
     case 2: stop()
+    case let id where Self.pickerKeys[id] != nil:
+      guard selectionShortcut != nil, let key = Self.pickerKeys[id] else { return }
+      handlePickerKey(key.code, shift: key.modifiers == shiftKey)
     default:
       guard let binding = hotkeys.services[id], let shortcut = Shortcut(binding.action) else { return }
       perform(shortcut, at: NSEvent.mouseLocation)
@@ -332,28 +337,42 @@ private final class Surface {
         NSApp.terminate(nil)
         return nil
       }
-      let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
-      switch event.keyCode {
-      case 53: self.hide()
-      case 36, 76:
-        self.updateHover()
-        self.begin()
-      case UInt16(kVK_Space):
-        guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
-        else { return event }
-        // Keep the capture type and any one-shot Copy or Disk destination.
-        // Holding Space must not switch back to a region.
-        if !event.isARepeat && self.kind % 3 != 1 { self.kind = self.isVideo ? 4 : 1 }
-      case 123: self.current?.view.nudge(dx: -step, dy: 0)
-      case 124: self.current?.view.nudge(dx: step, dy: 0)
-      case 125: self.current?.view.nudge(dx: 0, dy: -step)
-      case 126: self.current?.view.nudge(dx: 0, dy: step)
-      case 48 where self.selectionShortcut == nil:
-        self.kind = (self.kind + (event.modifierFlags.contains(.shift) ? 5 : 1)) % 6
-      default: return event
-      }
-      return nil
+      let flags = event.modifierFlags
+      if event.keyCode == kVK_Space,
+        event.isARepeat || !flags.intersection([.command, .control, .option, .shift]).isEmpty
+      { return event.isARepeat ? nil : event }
+      return self.handlePickerKey(Int(event.keyCode), shift: flags.contains(.shift)) ? nil : event
     }
+  }
+
+  // Only reserve picker controls while the foreground app keeps keyboard focus.
+  private static let pickerKeys: [UInt32: ServiceKey] = {
+    let arrows = [kVK_LeftArrow, kVK_RightArrow, kVK_DownArrow, kVK_UpArrow]
+    let plain = [kVK_Escape, kVK_Space, kVK_Return, kVK_ANSI_KeypadEnter] + arrows
+    let keys = plain.map { ServiceKey(code: $0, modifiers: 0) }
+      + arrows.map { ServiceKey(code: $0, modifiers: shiftKey) }
+    return Dictionary(uniqueKeysWithValues: keys.enumerated().map { (UInt32(100 + $0.offset), $0.element) })
+  }()
+
+  @discardableResult
+  private func handlePickerKey(_ code: Int, shift: Bool) -> Bool {
+    let step: CGFloat = shift ? 10 : 1
+    switch code {
+    case kVK_Escape: hide()
+    case kVK_Return, kVK_ANSI_KeypadEnter:
+      updateHover()
+      begin()
+    case kVK_Space:
+      if kind % 3 != 1 { kind = isVideo ? 4 : 1 }
+    case kVK_LeftArrow: current?.view.nudge(dx: -step, dy: 0)
+    case kVK_RightArrow: current?.view.nudge(dx: step, dy: 0)
+    case kVK_DownArrow: current?.view.nudge(dx: 0, dy: -step)
+    case kVK_UpArrow: current?.view.nudge(dx: 0, dy: step)
+    case kVK_Tab where selectionShortcut == nil:
+      kind = (kind + (shift ? 5 : 1)) % 6
+    default: return false
+    }
+    return true
   }
 
   func show(shortcut: Shortcut? = nil) {
@@ -366,9 +385,9 @@ private final class Surface {
     else { return }
     selectionShortcut = shortcut
     thumbnail.close()
-    previousApp = NSWorkspace.shared.frontmostApplication
+    previousApp = shortcut == nil ? NSWorkspace.shared.frontmostApplication : nil
     for s in NSScreen.screens {
-      let layer = Surface(s)
+      let layer = Surface(s, activates: shortcut == nil)
       let view = layer.view
       let saved = NSRectFromString(prefs.string(forKey: "region.\(s.displayID)") ?? "")
       let bounds = view.bounds
@@ -408,10 +427,16 @@ private final class Surface {
       layer.panel.orderFrontRegardless()
       view.glass?.attach(to: s)
     }
-    if shortcut == nil { showToolbar(on: screen) }
     monitorSelectionKeys()
-    NSApp.activate()
-    current?.panel.makeKey()
+    if shortcut == nil {
+      showToolbar(on: screen)
+      NSApp.activate()
+      current?.panel.makeKey()
+    } else {
+      for (id, key) in Self.pickerKeys {
+        hotkeys.bind(id, key.code, key.modifiers)
+      }
+    }
     refresh()
   }
 
@@ -485,6 +510,7 @@ private final class Surface {
   func hide(restoreFocus: Bool = true) {
     if let monitor { NSEvent.removeMonitor(monitor) }
     monitor = nil
+    for id in Self.pickerKeys.keys { hotkeys.release(id) }
     selectionShortcut = nil
     stopWindowTracking()
     barWindow?.orderOut(nil)

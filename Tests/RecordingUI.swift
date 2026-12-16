@@ -165,6 +165,8 @@ import ScreenCaptureKit
       guard let panel = NSApp.windows.compactMap({ $0 as? SelectionPanel }).first(where: {
         $0.isVisible && $0.frame.contains(overlap)
       }) else { throw Problem("No quick region picker") }
+      precondition(panel.styleMask.contains(.nonactivatingPanel))
+      precondition(!panel.canBecomeKey && !panel.isKeyWindow)
       precondition(panel.selection.selection.isEmpty)
       return panel
     }
