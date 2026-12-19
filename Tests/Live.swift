@@ -1,6 +1,7 @@
 import AVFoundation
 import AVKit
 import AppKit
+import CoreImage
 import ScreenCaptureKit
 
 @main struct TestRun {
@@ -31,6 +32,28 @@ import ScreenCaptureKit
     view.wantsLayer = true
     view.layer!.preferredDynamicRange = .high
     view.layer!.addSublayer(strip)
+  }
+
+  static func checkStill(_ data: Data, standard: CGImage, extended: CGImage) throws {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+      let base = CGImageSourceCreateImageAtIndex(
+        source, 0, [kCGImageSourceDecodeRequest: kCGImageSourceDecodeToSDR] as CFDictionary),
+      let hdr = CGImageSourceCreateImageAtIndex(
+        source, 0, [kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR] as CFDictionary)
+    else { throw Problem("Could not decode both HEIC representations") }
+    let context = CIContext()
+    func level(_ image: CGImage, _ column: Int) -> Float {
+      let box = CGRect(x: image.width * column / 8, y: image.height / 2, width: 1, height: 1)
+      var pixel = SIMD4<Float>.zero
+      context.render(CIImage(cgImage: image), toBitmap: &pixel, rowBytes: 16, bounds: box,
+        format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3))
+      return pixel.x
+    }
+    let white = level(base, 1)
+    let peak = level(hdr, 7)
+    print("HEIC base white and extended peak", white, peak)
+    precondition(abs(white - level(standard, 1)) < 0.08)
+    precondition(abs(peak - level(extended, 7)) < 0.35)
   }
 
   static func checkHighlights(_ url: URL, headroom: CGFloat) async throws {
@@ -104,8 +127,8 @@ import ScreenCaptureKit
     guard let item = list.windows.first(where: { $0.windowID == window.windowNumber }) else {
       throw Problem("Playback window missing")
     }
-    let image = try await Target(window: item, scale: window.backingScaleFactor)
-      .image(pointer: false, hdr: true, shadow: false)
+    let image = try await StillCapture.available().expose(
+      windowID: item.windowID, options: .init(hdr: true, pointer: false, shadow: false)).image(hdr: true)
     let context = CGContext(
       data: nil, width: image.width, height: image.height, bitsPerComponent: 32,
       bytesPerRow: image.width * 16, space: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!,
@@ -149,18 +172,23 @@ import ScreenCaptureKit
     guard let w = list.windows.first(where: { $0.windowID == window.windowNumber }) else {
       throw Problem("Window missing")
     }
-    let target = Target(window: w, scale: window.backingScaleFactor)
-    print("Window pixels", target.pixels)
+    let target = try await StillCapture.available()
     let settings = UserDefaults.standard
     for (hdr, full) in [(false, false), (true, false), (false, true), (true, true)] {
       settings.set(full, forKey: "fullQuality")
       settings.set(true, forKey: "compact1080")
-      let image = try await target.image(pointer: false, hdr: hdr, shadow: false)
+      let exposure = try await target.expose(
+        windowID: w.windowID, options: .init(hdr: hdr, pointer: false, shadow: false))
+      let image = exposure.image(hdr: hdr)
+      precondition(image.width == Int(window.frame.width * window.backingScaleFactor))
       let url = URL(
         fileURLWithPath: (full ? "native-" : "compact-") + (hdr ? "hdr.mp4" : "sdr.mp4"))
       let formats: [StillFormat] = hdr ? [.heic] : [.png, .heic, .jpeg]
       for format in formats {
-        let data = try format.encode(image, hdr: hdr)
+        let data = try format.encode(image, hdr: hdr, sdrBase: exposure.standard)
+        if hdr && image.contentHeadroom > 1 {
+          try checkStill(data, standard: exposure.standard, extended: image)
+        }
         try data.write(to: url.deletingPathExtension().appendingPathExtension(format.ext))
         print(hdr, format.name, data.count)
       }

@@ -27,6 +27,14 @@ import ScreenCaptureKit
     try await Task.sleep(for: .seconds(30))
   }
 
+  @MainActor static func waitForPanel() async throws {
+    for _ in 0..<150 {
+      if NSApp.windows.contains(where: { $0.isVisible && $0 is SelectionPanel }) { return }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    throw Problem("No selection panel after frame preparation.")
+  }
+
   @MainActor static func testServiceKeys(_ delegate: App, services: [[String: Any]]) async throws {
     let bundle = "example.test"
     func name(_ action: String) -> String {
@@ -100,7 +108,7 @@ import ScreenCaptureKit
     precondition(attached == noErr)
     let dispatched = SendEventToEventTarget(event, GetApplicationEventTarget())
     precondition(dispatched == noErr)
-    try await Task.sleep(for: .milliseconds(120))
+    try await waitForPanel()
     precondition(NSApp.windows.contains {
       $0.isVisible && ($0 as? SelectionPanel)?.selection.kind == 2
     })
@@ -159,8 +167,9 @@ import ScreenCaptureKit
     func assertNoToolbar() {
       precondition(!NSApp.windows.contains { $0.isVisible && $0.contentView is Toolbar })
     }
-    func picker(_ id: String) throws -> SelectionPanel {
+    func picker(_ id: String) async throws -> SelectionPanel {
       delegate.openPinchMode(board, userData: id, error: nil)
+      try await waitForPanel()
       assertNoToolbar()
       guard let panel = NSApp.windows.compactMap({ $0 as? SelectionPanel }).first(where: {
         $0.isVisible && $0.frame.contains(overlap)
@@ -199,7 +208,7 @@ import ScreenCaptureKit
         at: directory, includingPropertiesForKeys: nil)
       return Set(files.filter { $0.pathExtension == "png" })
     }
-    let cancel = try picker("5")
+    let cancel = try await picker("5")
     key(kVK_Space, in: cancel)
     precondition(cancel.selection.kind == 4)
     key(kVK_Escape, in: cancel)
@@ -218,14 +227,38 @@ import ScreenCaptureKit
         case "window":
           delegate.perform(App.Shortcut(action + ":1")!, at: click)
         case "region":
-          let panel = try picker(action + ":2")
+          let panel = try await picker(action + ":2")
           drag(click, in: panel)
         default:
-          let panel = try picker(action + ":2")
+          let panel = try await picker(action + ":2")
           key(kVK_Space, in: panel)
           precondition(panel.selection.kind == 1)
           send(.mouseMoved, exposed, to: panel)
           precondition(delegate.selectedWindowID == rear.windowID, "Exposed rear window")
+          // Keep the most recent event position even if AppKit's system
+          // cursor is elsewhere when the old polling interval elapses.
+          // Isolate this wait from real input on the test machine. A
+          // timer querying the system pointer would still change the ID.
+          let route = panel.selection.onHover
+          panel.selection.onHover = nil
+          try await Task.sleep(for: .milliseconds(230))
+          panel.selection.onHover = route
+          precondition(delegate.selectedWindowID == rear.windowID, "Stationary pointer")
+          func edge(_ dx: CGFloat) {
+            send(.mouseMoved, CGPoint(x: front.frame.minX + dx, y: overlap.y), to: panel)
+          }
+          for offset in [-0.25, 0.25, -0.5, 0.5] {
+            edge(offset)
+            precondition(delegate.selectedWindowID == rear.windowID, "Rear at shared edge")
+          }
+          edge(3)
+          precondition(delegate.selectedWindowID == front.windowID, "Cross into front")
+          for offset in [0.25, -0.25, 0.5, -0.5] {
+            edge(offset)
+            precondition(delegate.selectedWindowID == front.windowID, "Front at shared edge")
+          }
+          edge(-3)
+          precondition(delegate.selectedWindowID == rear.windowID, "Cross back into rear")
           send(.mouseMoved, overlap, to: panel)
           precondition(delegate.selectedWindowID == front.windowID, "Frontmost window")
           let box = CGRect(
@@ -274,7 +307,7 @@ import ScreenCaptureKit
     precondition(delegate.waiting != nil)
     assertNoToolbar()
     delegate.cancelTimer()
-    let region = try picker("5")
+    let region = try await picker("5")
     drag(exposed, in: region)
     precondition(delegate.waiting != nil && !region.isVisible)
     delegate.cancelTimer()
@@ -287,6 +320,25 @@ import ScreenCaptureKit
     try await waitForCapture()
     precondition(FileManager.default.fileExists(atPath: recording.destination.path))
     print("Verified direct window recording and screen and region recording dispatch.")
+
+    // The real window is gone by mouse-up. The saved pixels must still be
+    // the original opaque orange panel, including on the clipboard path.
+    let frozen = try await picker("clipboard:2")
+    fixture.terminate()
+    for _ in 0..<60 {
+      if !fixture.isRunning { break }
+      try await Task.sleep(for: .milliseconds(25))
+    }
+    precondition(!fixture.isRunning)
+    try await Task.sleep(for: .milliseconds(150))
+    drag(overlap, in: frozen)
+    try await waitForCapture()
+    guard let data = NSImage(pasteboard: board)?.tiffRepresentation,
+      let rep = NSBitmapImageRep(data: data),
+      let sample = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.usingColorSpace(.sRGB)
+    else { throw Problem("Missing frozen region pixels") }
+    precondition(sample.redComponent > 0.8 && sample.blueComponent < 0.5)
+    print("Verified original pixels after the source process terminated.")
   }
 
   @MainActor static func main() async throws {
@@ -318,7 +370,11 @@ import ScreenCaptureKit
     }
     prefs.set(false, forKey: "compact1080")
     delegate.toggle()
-    try await Task.sleep(for: .milliseconds(300))
+    delegate.toggle()
+    try await Task.sleep(for: .milliseconds(350))
+    precondition(!NSApp.windows.contains { $0.isVisible && $0 is SelectionPanel })
+    delegate.toggle()
+    try await waitForPanel()
     guard let bar = app.windows.first(where: { $0.contentView is Toolbar && $0.isVisible }) else {
       throw Problem("No toolbar after toggle")
     }
@@ -392,10 +448,10 @@ import ScreenCaptureKit
         "Verified uninterrupted live drag at", positions.count,
         "positions, resizes and minimum size.")
     }
-    precondition(!panel.ignoresMouseEvents && !panel.isMovable)
+    precondition(panel.ignoresMouseEvents == view.virtualCursor && !panel.isMovable)
     precondition(
-      !panel.isOpaque && panel.backgroundColor!.alphaComponent > 0
-        && panel.backgroundColor!.alphaComponent < 0.1)
+      !panel.isOpaque && panel.backgroundColor!.alphaComponent < 0.01
+        && (panel.ignoresMouseEvents || panel.backgroundColor!.alphaComponent > 0))
     precondition(panel.styleMask.contains(.nonactivatingPanel))
     precondition(!panel.canBecomeKey && !panel.isKeyWindow)
     precondition(bar.styleMask.contains(.nonactivatingPanel))
@@ -408,7 +464,7 @@ import ScreenCaptureKit
       precondition(panel.contentView?.hitTest(p) === view)
       let top = NSWindow.windowNumber(
         at: panel.convertPoint(toScreen: p), belowWindowWithWindowNumber: 0)
-      precondition(top == panel.windowNumber, "Pointer would hit a different window")
+      precondition((top == panel.windowNumber) != view.virtualCursor, "Unexpected pointer routing")
     }
     let serviceInfo = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
     let plist =
@@ -469,7 +525,7 @@ import ScreenCaptureKit
         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
         context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
       panel.sendEvent(move)
-      precondition(hoverPoints.last == inside && !panel.isOpaque && !panel.ignoresMouseEvents)
+      precondition(hoverPoints.last == inside && !panel.isOpaque && panel.ignoresMouseEvents == view.virtualCursor)
     }
     precondition(hoverPoints.count == 6)
     print("Verified live surface, foreground input and pointer routing in all six modes.")

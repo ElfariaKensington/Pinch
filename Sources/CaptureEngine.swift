@@ -2,7 +2,6 @@ import AppKit
 import AVFoundation
 import CoreMedia
 import ScreenCaptureKit
-import UniformTypeIdentifiers
 import VideoToolbox
 
 @MainActor
@@ -13,52 +12,6 @@ final class CaptureEngine {
 
     var isRecording: Bool {
         activeRecorder != nil
-    }
-
-    func captureScreenshot(
-        mode: CaptureMode,
-        screen: NSScreen,
-        region: CGRect?,
-        windowID: CGWindowID?,
-        format: CaptureFormat,
-        outputDirectory: URL,
-        destination: SaveDestination,
-        showFloatingThumbnail: Bool
-    ) async {
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let (filter, fhdSize, sourceRect) = try makeFilterAndGeometry(
-                content: content,
-                mode: mode,
-                screen: screen,
-                region: region,
-                windowID: windowID,
-                scaleToFHD: true
-            )
-
-            let config = SCStreamConfiguration()
-            config.width = fhdSize.width
-            config.height = fhdSize.height
-            config.showsCursor = false
-            config.captureDynamicRange = (format == .hdr) ? .hdrLocalDisplay : .SDR
-            config.pixelFormat = (format == .hdr) ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA
-            if let sourceRect {
-                config.sourceRect = sourceRect
-            }
-
-            let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-
-            try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
-            let ext = (format == .hdr) ? "heic" : "png"
-            let url = outputDirectory.appendingPathComponent(timestampedFilename(prefix: "Screenshot", ext: ext))
-
-            try writeImage(cgImage, to: url, hdr: format == .hdr)
-
-            let preview = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-            handlePostSave(url: url, destination: destination, previewImage: preview, showThumbnail: showFloatingThumbnail, screen: screen)
-        } catch {
-            showErrorAlert("Screenshot failed", message: error.localizedDescription)
-        }
     }
 
     func startRecording(
@@ -241,17 +194,6 @@ final class CaptureEngine {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
         return "\(prefix) \(df.string(from: Date())).\(ext)"
-    }
-
-    private func writeImage(_ cgImage: CGImage, to url: URL, hdr: Bool) throws {
-        let uti = hdr ? UTType.heic.identifier as CFString : UTType.png.identifier as CFString
-        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, uti, 1, nil) else {
-            throw NSError(domain: "ScreenSnapOverlay", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not create image destination."])
-        }
-        CGImageDestinationAddImage(dest, cgImage, nil)
-        if !CGImageDestinationFinalize(dest) {
-            throw NSError(domain: "ScreenSnapOverlay", code: 3, userInfo: [NSLocalizedDescriptionKey: "Failed to write image file."])
-        }
     }
 
     private func generateVideoThumbnail(for url: URL) async -> NSImage? {

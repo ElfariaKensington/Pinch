@@ -50,6 +50,8 @@ import ScreenCaptureKit
       CVPixelBufferLockBaseAddress(atlas, .readOnly)
       defer { CVPixelBufferUnlockBaseAddress(atlas, .readOnly) }
       let depth = Int(layout.depth)
+      let corner = CVPixelBufferGetBaseAddress(atlas)!.load(as: UInt32.self)
+      precondition(corner >> 24 > 0 && corner >> 24 < 32)
       let expected: [UInt32] = [0xff0000, 0x0000ff, 0x00ff00, 0xffff00]
       for (i, strip) in layout.strips.enumerated() {
         let x = Int(i < 2 ? strip.midX : strip.height / 2)
@@ -59,9 +61,13 @@ import ScreenCaptureKit
         }
         let edge = pixel(i.isMultiple(of: 2) ? 0 : depth - 1)
         let inside = pixel(i.isMultiple(of: 2) ? depth - 1 : 0)
-        precondition(edge >> 24 == 255 && inside >> 24 < 50)
-        if box.width > 16 {
-          precondition(edge & 0x0080_8080 == expected[i] & 0x0080_8080)
+        // Flat input leaves the background intact, with only a white glint.
+        precondition(edge >> 24 > 0 && edge >> 24 < 32 && inside >> 24 < 5)
+        for channel in [0, 8, 16] {
+          let base = Int(expected[i] >> channel & 255)
+          let premultiplied = Int(edge >> channel & 255)
+          let output = premultiplied + base * (255 - Int(edge >> 24)) / 255
+          precondition(output >= base, "Flat edges must not darken")
         }
       }
     }
@@ -80,6 +86,7 @@ import ScreenCaptureKit
     }
     CVPixelBufferUnlockBaseAddress(source, [])
     var reversals = 0
+    var refractions = 0
     for offset in 0...44 {
       let margin = CGFloat(48 - offset)
       let box = canvas.insetBy(dx: margin, dy: margin)
@@ -97,7 +104,7 @@ import ScreenCaptureKit
         let x = Int(i < 2 ? strip.midX : strip.height / 2)
         var previous = 0
         for step in 0...depth {
-          let background = step < Int(CGFloat(offset) * scale) ? 0 : 242
+          let background = step < Int(CGFloat(offset) * scale) ? 0 : 255
           var brightness = background
           if step < depth {
             let y = i * depth + (i.isMultiple(of: 2) ? step : depth - 1 - step)
@@ -106,6 +113,7 @@ import ScreenCaptureKit
               fromByteOffset: index, as: UInt32.self)
             brightness = Int(pixel >> 8 & 255) + background * (255 - Int(pixel >> 24)) / 255
           }
+          if background == 0 && brightness > 190 { refractions += 1 }
           if previous > 127 && brightness <= 127 { reversals += 1 }
           previous = brightness
         }
@@ -113,7 +121,8 @@ import ScreenCaptureKit
     }
     print("Reversed boundaries at scale", scale, reversals)
     precondition(reversals == 0)
-    print("Verified Metal edge orientation and alpha at scale", scale)
+    precondition(refractions > 0, "Refraction must still bend the test pattern")
+    print("Verified non-darkening glass at scale", scale, "displaced samples", refractions)
   }
 
   @MainActor static func main() async throws {
@@ -141,13 +150,20 @@ import ScreenCaptureKit
     view.kind = 5
     view.selection = NSRect(x: 60, y: 52, width: 440, height: 256)
     precondition(view.layer!.sublayers!.allSatisfy { $0.cornerRadius != 3.25 })
-    precondition(SelectionOutline.radius(view.selection) == 20)
+    precondition(SelectionOutline.bevelWidth(view.selection) == 20)
     let edge = view.layer!.sublayers!.first(where: { $0.contentsCenter.width < 1 })!
     if (window.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1 {
       precondition(edge.contentsHeadroom == 7)
     }
     let dimmer = view.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }.first!
     precondition(dimmer.fillColor?.alpha == 0.5)
+    func isDimmed(_ p: CGPoint) -> Bool { dimmer.path!.contains(p, using: .evenOdd) }
+    for x in [view.selection.minX + 1, view.selection.maxX - 1] {
+      for y in [view.selection.minY + 1, view.selection.maxY - 1] {
+        precondition(!isDimmed(CGPoint(x: x, y: y)), "Free selection corner was rounded")
+      }
+    }
+    precondition(isDimmed(CGPoint(x: view.selection.minX - 1, y: view.selection.minY + 1)))
     window.orderBack(nil)
     try await Task.sleep(for: .milliseconds(450))
     let stock = try await SCShareableContent.excludingDesktopWindows(
@@ -184,6 +200,13 @@ import ScreenCaptureKit
       }
       let peak = data.max()!
       print("peak", peak)
+      if hdr {
+        let x = Int(view.selection.minX * 2)
+        let index = (img.height / 2 * img.width + x) * 4
+        let core = data[index...index + 2]
+        print("White stroke", Array(core))
+        precondition(core.min()! > 0.96 * core.max()!)
+      }
       if hdr && (window.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1) > 1.5 {
         precondition(peak > 1.1)
         let heic = try StillFormat.heic.encode(img, hdr: true)
@@ -196,7 +219,7 @@ import ScreenCaptureKit
           let index = (img.height / 3 * img.width + x) * 4
           let halo = data[index...index + 2].max()!
           print("Outer glow at four points", halo)
-          precondition(halo > 1.1)
+          precondition(halo > 0.1 && halo < 1.1)
         }
         if let output = CommandLine.arguments.dropFirst().first {
           try heic.write(to: URL(fileURLWithPath: output))
@@ -204,36 +227,44 @@ import ScreenCaptureKit
       }
     }
     view.kind = 4
-    view.hovered = CGRect(x: 10, y: 40, width: 160, height: 250)
+    // Source alpha has curved bottom corners and square top corners.
+    let shape = CGContext(data: nil, width: 160, height: 250, bitsPerComponent: 8,
+      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    shape.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: 160, height: 250),
+      cornerWidth: 35, cornerHeight: 35, transform: nil))
+    shape.fillPath()
+    shape.fill(CGRect(x: 0, y: 125, width: 160, height: 125))
+    let contour = WindowContour.trace(shape.makeImage()!)!
+    view.setWindow(CGRect(x: 10, y: 40, width: 160, height: 250), contour: contour)
     try await Task.sleep(for: .milliseconds(240))
-    let rim = view.layer!.sublayers!.first(where: { $0.contentsCenter.width < 1 })!
+    precondition(isDimmed(CGPoint(x: 11, y: 41)), "Bottom corner must follow source alpha")
+    precondition(!isDimmed(CGPoint(x: 11, y: 289)), "Top corner must remain square")
+    precondition(isDimmed(CGPoint(x: 18, y: 48)), "Native outline is deeper than a 20 pt arc")
+    let stroke = view.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }.last!
     let shade = view.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }.first!
     view.hovered = CGRect(x: 240, y: 80, width: 300, height: 140)
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-      func checkAlignment() {
-        let box = view.glass!.layer.frame
-        let pad = SelectionOutline.padding
-        precondition(rim.frame == box.insetBy(dx: -pad, dy: -pad))
-        precondition(!shade.path!.contains(CGPoint(x: box.midX, y: box.midY), using: .evenOdd))
-        precondition(shade.path!.contains(CGPoint(x: box.minX - 1, y: box.midY), using: .evenOdd))
-      }
-      try await Task.sleep(for: .milliseconds(55))
-      checkAlignment()
-      let x = rim.position.x
-      print("Window transition", 90, x, 390)
-      precondition(x > 90 && x < 390)
-      view.hovered = CGRect(x: 100, y: 50, width: 200, height: 180)
-      precondition(rim.position.x == x)
-      try await Task.sleep(for: .milliseconds(55))
-      checkAlignment()
-      precondition(abs(rim.position.x - 200) <= abs(x - 200))
-      try await Task.sleep(for: .milliseconds(200))
-      checkAlignment()
-      precondition(view.glass!.layer.frame == view.hovered)
+    func checkAlignment() {
+      let box = view.glass!.layer.frame
+      precondition(box == view.hovered, "Highlight must snap to the actual window")
+      precondition(stroke.path?.boundingBoxOfPath == box && !stroke.isHidden)
+      precondition(!shade.path!.contains(CGPoint(x: box.midX, y: box.midY), using: .evenOdd))
+      precondition(shade.path!.contains(CGPoint(x: box.minX - 1, y: box.midY), using: .evenOdd))
     }
+    try await Task.sleep(for: .milliseconds(55))
+    checkAlignment()
+    for i in 0..<12 {
+      view.hovered = CGRect(x: i % 2 == 0 ? 100 : 240, y: 50, width: 200, height: 180)
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    try await Task.sleep(for: .milliseconds(70))
+    checkAlignment()
+    try await Task.sleep(for: .milliseconds(200))
+    checkAlignment()
+    print("Window changes snap to the final bounds and remain aligned.")
     view.kind = 5
     view.selection = NSRect(x: 20, y: 25, width: 24, height: 18)
-    precondition(SelectionOutline.radius(view.selection) == 4)
+    precondition(SelectionOutline.bevelWidth(view.selection) == 4)
     view.kind = 1
     view.hovered = NSRect(x: 12, y: 20, width: 201, height: 126)
     view.kind = 3

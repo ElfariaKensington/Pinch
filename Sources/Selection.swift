@@ -40,9 +40,20 @@ final class SelectionView: NSView {
     }
   }
 
+  private var windowContour: WindowContour?
+  private var windowRect: CGRect?
   var hovered: CGRect? {
-    didSet {
-      if hovered != oldValue, isWindow { refreshOutline(duration: 0.11) }
+    get { windowRect }
+    set { setWindow(newValue, contour: nil) }
+  }
+
+  func setWindow(_ rect: CGRect?, contour: WindowContour?) {
+    guard rect != windowRect || contour?.path !== windowContour?.path else { return }
+    windowRect = rect
+    windowContour = contour
+    if isWindow {
+      glass?.discardPreviousWindow()
+      refreshOutline()
     }
   }
 
@@ -129,8 +140,12 @@ final class SelectionView: NSView {
   private func refreshOutline(duration: CFTimeInterval = 0) {
     let rect = highlight
     let display = window?.screen ?? NSScreen.main
+    let windowPath: CGPath? = isWindow && !rect.isEmpty ? hovered.map {
+      windowContour?.placed(in: $0) ?? CGPath(rect: $0, transform: nil)
+    } : nil
     outline?.update(
-      rect, in: bounds, dim: isWindow || (isRegion && (!captureOnRelease || !rect.isEmpty)),
+      rect, in: bounds, windowPath: windowPath,
+      dim: isWindow || (isRegion && (!captureOnRelease || !rect.isEmpty)),
       extended: (display?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1,
       duration: duration)
   }
@@ -174,7 +189,9 @@ final class SelectionView: NSView {
   }
 
   override func mouseEntered(with event: NSEvent) {
-    mouseMoved(with: event)
+    // A click-through panel receives synthetic tracking-area entries when
+    // ordered. In virtual mode the event tap owns the pointer position.
+    if !virtualCursor { mouseMoved(with: event) }
   }
 
   override func mouseExited(with event: NSEvent) {
@@ -194,7 +211,7 @@ final class SelectionView: NSView {
     gesture = nil
     guard isRegion else {
       onHover?(point)
-      // Snap to the hit at mouse-down, even if the last hover is animating.
+      // Keep the highlighted target through mouse-up or a deliberate drag.
       refreshOutline()
       pendingChoice = !isWindow || !highlight.isEmpty
       if isWindow {

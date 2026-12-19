@@ -49,6 +49,7 @@ extension App {
     for n in [0, 5, 10] {
       menu.add(n == 0 ? "None" : "\(n) Seconds", prefs.integer(forKey: "delay") == n) {
         prefs.set(n, forKey: "delay")
+          self.refresh()
       }
     }
     if isVideo {

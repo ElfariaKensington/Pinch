@@ -7,15 +7,21 @@ import QuartzCore
   // Linear luminance relative to display white, before display-specific tone mapping.
   private static let peak: Float = 7
   private let shade = CAShapeLayer()
+  private let outerGlow = CALayer()
+  private let exterior = CAShapeLayer()
+  private let windowStroke = CAShapeLayer()
+  private let windowGlow = CAGradientLayer()
+  private let glowMask = CAShapeLayer()
+  private let glassMask = CAShapeLayer()
   private let rim = CALayer()
   private let shimmer = CALayer()
   let glass = SelectionLens()
   private var lastKey = -1
   private static var textures: [Int: CGImage] = [:]
 
-  nonisolated static let maxRadius: CGFloat = 20
-  nonisolated static func radius(_ rect: CGRect) -> CGFloat {
-    min(maxRadius, floor(min(rect.width, rect.height) / 4))
+  nonisolated static let maxBevelWidth: CGFloat = 20
+  nonisolated static func bevelWidth(_ rect: CGRect) -> CGFloat {
+    min(maxBevelWidth, floor(min(rect.width, rect.height) / 4))
   }
 
   init(in host: CALayer) {
@@ -34,36 +40,95 @@ import QuartzCore
       host.addSublayer(layer)
     }
     shimmer.opacity = 0
+    // Trace the native silhouette, including asymmetric corners, in the
+    // same coordinate system as the shading and the window hit bounds.
+    for line in [windowStroke, glowMask] {
+      line.fillColor = nil
+      line.strokeColor = NSColor.white.cgColor
+      line.lineJoin = .round
+      line.contentsScale = 2
+    }
+    windowStroke.lineWidth = 1.5
+    windowStroke.preferredDynamicRange = .high
+    windowStroke.shadowColor = NSColor.white.cgColor
+    windowStroke.shadowOpacity = 0.75
+    windowStroke.shadowOffset = .zero
+    windowStroke.shadowRadius = 2
+    glowMask.lineWidth = 2
+    glowMask.shadowColor = NSColor.white.cgColor
+    glowMask.shadowOpacity = 1
+    glowMask.shadowRadius = 5
+    glowMask.shadowOffset = .zero
+    windowGlow.colors = [
+      NSColor(srgbRed: 0.82, green: 0.93, blue: 1, alpha: 1).cgColor,
+      NSColor(srgbRed: 1, green: 0.92, blue: 0.80, alpha: 1).cgColor,
+      NSColor(srgbRed: 0.92, green: 0.86, blue: 1, alpha: 1).cgColor,
+    ]
+    windowGlow.startPoint = CGPoint(x: 0, y: 1)
+    windowGlow.endPoint = CGPoint(x: 1, y: 0)
+    windowGlow.mask = glowMask
+    // Spread the extra light outside the contour without washing out the glass.
+    exterior.fillRule = .evenOdd
+    exterior.contentsScale = 2
+    outerGlow.mask = exterior
+    outerGlow.shadowColor = NSColor.white.cgColor
+    outerGlow.shadowOpacity = 0.82
+    outerGlow.shadowRadius = 9
+    outerGlow.shadowOffset = .zero
+    host.addSublayer(outerGlow)
+    host.addSublayer(windowGlow)
+    host.addSublayer(windowStroke)
   }
 
   func update(
-    _ rect: CGRect, in bounds: CGRect, dim: Bool,
+    _ rect: CGRect, in bounds: CGRect, windowPath: CGPath?, dim: Bool,
     extended: Bool, duration: CFTimeInterval
   ) {
     let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    let time = reduce || rim.isHidden || rim.contents == nil ? 0 : duration
-    glass.place(in: bounds, rect: rect, duration: time) { [weak self] visible in
-      self?.paint(visible, in: bounds, dim: dim, extended: extended, reduce: reduce)
+    let time = reduce || windowPath != nil || rim.isHidden || rim.contents == nil ? 0 : duration
+    glass.place(in: bounds, rect: rect, duration: time) {
+      [weak self] visible in
+      self?.paint(visible, in: bounds, windowPath: windowPath,
+        dim: dim, extended: extended, reduce: reduce)
     }
   }
 
-  private func paint(_ rect: CGRect, in bounds: CGRect, dim: Bool, extended: Bool, reduce: Bool) {
+  private func paint(
+    _ rect: CGRect, in bounds: CGRect, windowPath: CGPath?, dim: Bool, extended: Bool, reduce: Bool
+  ) {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     defer { CATransaction.commit() }
     let path = CGMutablePath()
     path.addRect(bounds)
-    if !rect.isEmpty {
-      let radius = Self.radius(rect)
-      path.addRoundedRect(in: rect, cornerWidth: radius, cornerHeight: radius)
+    outerGlow.isHidden = windowPath == nil
+    windowStroke.isHidden = windowPath == nil
+    windowGlow.isHidden = windowPath == nil
+    if let windowPath {
+      path.addPath(windowPath)
+      outerGlow.frame = bounds
+      exterior.frame = bounds
+      exterior.path = path
+      outerGlow.shadowPath = windowPath.copy(
+        strokingWithWidth: 9, lineCap: .round, lineJoin: .round, miterLimit: 1)
+      windowStroke.frame = bounds
+      windowStroke.path = windowPath
+      windowGlow.frame = bounds
+      glowMask.frame = bounds
+      glowMask.path = windowPath
+      var local = CGAffineTransform(translationX: -rect.minX, y: -rect.minY)
+      glassMask.frame = CGRect(origin: .zero, size: rect.size)
+      glassMask.path = windowPath.copy(using: &local)
+      glass.layer.mask = glassMask
+    } else {
+      glass.layer.mask = nil
+      if !rect.isEmpty { path.addRect(rect) }
     }
     shade.frame = bounds
     shade.isHidden = !dim
     shade.path = path
-    rim.isHidden = rect.isEmpty
-    let animate =
-      !rect.isEmpty && Self.radius(rect) == Self.maxRadius
-      && !reduce
+    rim.isHidden = rect.isEmpty || windowPath != nil
+    let animate = !rim.isHidden && !reduce
     shimmer.isHidden = !animate
     if !animate {
       shimmer.removeAnimation(forKey: "wash")
@@ -77,11 +142,11 @@ import QuartzCore
       wash.repeatCount = .infinity
       shimmer.add(wash, forKey: "wash")
     }
-    guard !rect.isEmpty else { return }
-    let r = Self.radius(rect)
-    let key = Int(r) * 4 + (extended ? 1 : 0) + (animate ? 2 : 0)
+    guard !rim.isHidden else { return }
+    let key = (extended ? 1 : 0) + (animate ? 2 : 0)
     if key != lastKey {
-      let cap = Self.padding + r
+      // Preserve the inner edge of the 90-degree join when stretching a long region.
+      let cap = Self.padding + 6
       let side = cap * 2 + 96
       let inset = cap / side
       for layer in [rim, shimmer] where layer === rim || animate {
@@ -89,7 +154,7 @@ import QuartzCore
         let cacheKey = key * 2 + (alternate ? 1 : 0)
         if Self.textures[cacheKey] == nil {
           Self.textures[cacheKey] = Self.texture(
-            radius: r, side: side, extended: extended, alternate: alternate)
+            side: side, extended: extended, alternate: alternate)
         }
         layer.contentsCenter = CGRect(
           x: inset, y: inset, width: 1 - inset * 2, height: 1 - inset * 2)
@@ -102,17 +167,21 @@ import QuartzCore
     shimmer.frame = rim.frame
   }
 
-  private static func texture(radius: CGFloat, side: CGFloat, extended: Bool, alternate: Bool)
+  private static func texture(side: CGFloat, extended: Bool, alternate: Bool)
     -> CGImage?
   {
     let count = Int(side * 2)
     let half = Float(side) * 0.5
-    let r = Float(radius)
-    let inner = half - Float(padding) - r
-    let rose: SIMD3<Float> = alternate ? [1, 0.50, 0.33] : [1, 0.22, 0.53]
-    let iris: SIMD3<Float> = alternate ? [0.85, 0.26, 1] : [0.28, 0.34, 1]
-    let honey: SIMD3<Float> = alternate ? [1, 0.34, 0.46] : [1, 0.70, 0.25]
-    let peach: SIMD3<Float> = alternate ? [1, 0.68, 0.29] : [1, 0.89, 0.65]
+    let inner = half - Float(padding)
+    // A neutral white stroke, with a trace of cool and warm light in the falloff.
+    let cool = SIMD3<Float>(0.77, 0.91, 1)
+    let warm = SIMD3<Float>(1, 0.91, 0.73)
+    let lilac = SIMD3<Float>(0.92, 0.83, 1)
+    let blush = SIMD3<Float>(1, 0.85, 0.86)
+    let topLeft = alternate ? lilac : cool
+    let topRight = alternate ? cool : blush
+    let bottomLeft = alternate ? blush : warm
+    let bottomRight = alternate ? warm : lilac
     let white = SIMD3<Float>(repeating: 1)
     let peak = extended ? Self.peak : 1
     var data = Data(count: count * count * 8)
@@ -122,29 +191,23 @@ import QuartzCore
         let y = (Float(row) + 0.5) * 0.5 - half
         let dy = abs(y) - inner
         let v = min(1, max(0, 0.5 + y / (2 * inner)))
-        let left = rose + (honey - rose) * v
-        let right = iris + (peach - iris) * v
+        let left = topLeft + (bottomLeft - topLeft) * v
+        let right = topRight + (bottomRight - topRight) * v
         for col in 0..<count {
           let x = (Float(col) + 0.5) * 0.5 - half
           let dx = abs(x) - inner
-          let d = sqrtf(max(dx, 0) * max(dx, 0) + max(dy, 0) * max(dy, 0)) + min(0, max(dx, dy)) - r
+          let d = sqrtf(max(dx, 0) * max(dx, 0) + max(dy, 0) * max(dy, 0)) + min(0, max(dx, dy))
           if abs(d) >= Float(padding) { continue }
           let u = min(1, max(0, 0.5 + x / (2 * inner)))
           let tint = left + (right - left) * u
-          // Soft violet fades toward the top right. Keep the warm lower edge brighter.
-          let intensity: Float = extended ? 1 - 0.30 * u * (1 - v) : 1
-          let core = min(1, max(0, (1.21 - abs(d)) * 2))
-          // Composite a bright inner halo and a diffused outer wash in linear light.
-          // Narrow the spill inside the selection so text near the edge stays clear.
-          let distance = d > 0 ? d : d * 1.65
+          let core = min(1, max(0, (1.04 - abs(d)) * 2))
+          let distance = d > 0 ? d : d * 1.8
           let squared = distance * distance
           let bloom =
-            0.48 * expf(-squared / 7) + 0.35 * expf(-squared / 52)
-            + 0.16 * expf(-squared / 210)
-          let glow = bloom * (d > 0 ? 1 : 0.72) * (1 - core)
-          let hue = tint * tint
-          let light = (white * 0.58 + tint * 0.42) * (peak * intensity * core)
-          let rgb = light + hue * (glow * (extended ? 4.9 * intensity : 1))
+            0.35 * expf(-squared / 6) + 0.18 * expf(-squared / 40)
+            + 0.055 * expf(-squared / 140)
+          let glow = bloom * (d > 0 ? 1 : 0.46) * (1 - core)
+          let rgb = white * (peak * core) + tint * (glow * (extended ? 2.45 : 1))
           pixels[row * count + col] = SIMD4(
             Float16(rgb.x), Float16(rgb.y), Float16(rgb.z), Float16(core + glow))
         }

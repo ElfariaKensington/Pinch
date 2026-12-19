@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import IOSurface
 import Metal
 import ScreenCaptureKit
@@ -9,7 +10,7 @@ struct LensLayout: Equatable {
   let area: CGRect
   let scale: CGFloat
   let canvas: CGRect
-  let radius: CGFloat
+  let bevel: CGFloat
 
   init(_ rect: CGRect, in canvas: CGRect, scale: CGFloat) {
     self.canvas = canvas
@@ -19,7 +20,7 @@ struct LensLayout: Equatable {
     let right = ((rect.maxX - canvas.minX) * scale).rounded()
     let bottom = ((canvas.maxY - rect.minY) * scale).rounded()
     area = CGRect(x: left, y: top, width: right - left, height: bottom - top)
-    radius = SelectionOutline.radius(
+    bevel = SelectionOutline.bevelWidth(
       CGRect(
         x: 0, y: 0, width: area.width / scale, height: area.height / scale))
   }
@@ -30,7 +31,7 @@ struct LensLayout: Equatable {
       width: area.width / scale, height: area.height / scale)
   }
 
-  var depth: CGFloat { ceil(radius * scale) }
+  var depth: CGFloat { ceil(bevel * scale) }
 
   var strips: [CGRect] {
     let w = area.width
@@ -61,7 +62,7 @@ final class LensRenderer: @unchecked Sendable {
     self.queue = queue
     let attributes: [CFString: Any] = [
       kCVPixelBufferWidthKey: Int(max(size.width, size.height)),
-      kCVPixelBufferHeightKey: 4 * Int(ceil(SelectionOutline.maxRadius * scale)),
+      kCVPixelBufferHeightKey: 4 * Int(ceil(SelectionOutline.maxBevelWidth * scale)),
       kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
       kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
       kCVPixelBufferMetalCompatibilityKey: true,
@@ -111,12 +112,12 @@ final class LensRenderer: @unchecked Sendable {
       IOSurfaceSetValue(frame.surface, kIOSurfaceColorSpace, profile)
     }
     var region = SIMD4<Float>(Float(box.minX), Float(box.minY), Float(box.width), Float(box.height))
-    var radius = Float(layout.radius * layout.scale)
+    var bevel = Float(layout.bevel * layout.scale)
     encoder.setComputePipelineState(pipeline)
     encoder.setTexture(input, index: 0)
     encoder.setTexture(atlas, index: 1)
     encoder.setBytes(&region, length: MemoryLayout.size(ofValue: region), index: 0)
-    encoder.setBytes(&radius, length: MemoryLayout.size(ofValue: radius), index: 1)
+    encoder.setBytes(&bevel, length: MemoryLayout.size(ofValue: bevel), index: 1)
     encoder.dispatchThreads(
       MTLSize(width: length, height: d, depth: 4),
       threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
@@ -133,9 +134,9 @@ final class LensRenderer: @unchecked Sendable {
 
     kernel void glass(texture2d<float, access::sample> scene [[texture(0)]],
                       texture2d<float, access::write> atlas [[texture(1)]],
-                      constant float4 &box [[buffer(0)]], constant float &radius [[buffer(1)]],
+                      constant float4 &box [[buffer(0)]], constant float &bevel [[buffer(1)]],
                       uint3 id [[thread_position_in_grid]]) {
-      uint band = uint(ceil(radius));
+      uint band = uint(ceil(bevel));
       uint2 dst = uint2(id.x, id.z * band + id.y);
       float2 size = box.zw;
       float2 p = float2(id.xy) + 0.5f;
@@ -147,34 +148,37 @@ final class LensRenderer: @unchecked Sendable {
         p = p.yx + float2(id.z == 3 ? size.x - band : 0.0f, band);
       }
 
-      // Distance and analytic outward normal of the same circular corner used
-      // by the outline. The displacement reaches zero before the normal vanishes.
+      // The square bevel reaches both edges right into the corner. Blend
+      // displacement directions there so the two strips meet without a seam.
       float2 center = p - 0.5f * size;
-      float2 arc = max(abs(center) - (0.5f * size - radius), 0.0f);
+      float2 arc = max(abs(center) - (0.5f * size - bevel), 0.0f);
       float dist = length(arc);
-      float depth = radius - dist;
+      float depth = bevel - max(arc.x, arc.y);
       if (depth < -0.5f || dist < 0.001f) {
         atlas.write(float4(0), dst);
         return;
       }
       float2 normal = sign(center) * arc / dist;
-      float t = saturate(depth / radius);
+      float t = saturate(depth / bevel);
       float roll = (1.0f - t) * (1.0f - t);
       // The sampled depth must increase toward the center. A quadratic
       // offset k*r*(1-t)^2 has minimum slope 1-2k after adding the depth.
       // Keep k below 0.5 so a moving edge never mirrors a glyph or line.
-      float2 shift = (0.14f * normal + 0.12f * center / size) * radius * roll;
+      float2 shift = (0.14f * normal + 0.12f * center / size) * bevel * roll;
       float2 uv = box.xy + p - shift;
       constexpr sampler tap(coord::pixel, filter::linear, address::clamp_to_edge);
-      float3 rgb = scene.sample(tap, uv).rgb;
-      // A soft reflection under the HDR rim. Fade to the actual desktop so
-      // the clear face never needs a sampled copy or a hard inner seam.
-      float highlight = 0.095f * roll * (0.65f - 0.35f * normal.y);
-      rgb = mix(rgb * 0.95f, float3(1), highlight);
-      // Blend only when the displaced and live pixels are less than a pixel apart.
-      float fade = min(0.78f, 1.0f - 2.5f / max(4.0f, radius));
-      float alpha = smoothstep(-0.5f, 0.5f, depth) * (1.0f - smoothstep(fade, 1.0f, t));
-      atlas.write(float4(rgb, 1.0f) * alpha, dst);
+      float3 bent = scene.sample(tap, uv).rgb;
+      float3 flat = scene.sample(tap, box.xy + p).rgb;
+      // Refraction changes sampling position, never exposure. On a flat
+      // surface leave the original (possibly HDR) desktop visible through
+      // the glass instead of replacing it with the SDR preview texture.
+      float3 delta = abs(bent - flat);
+      float coverage = smoothstep(0.001f, 0.016f, max(delta.r, max(delta.g, delta.b)));
+      float reflection = 0.095f * roll * (0.65f - 0.35f * normal.y);
+      float fade = min(0.78f, 1.0f - 2.5f / max(4.0f, bevel));
+      float weight = smoothstep(-0.5f, 0.5f, depth) * (1.0f - smoothstep(fade, 1.0f, t));
+      float4 refracted = float4(bent, 1.0f) * coverage;
+      atlas.write(mix(refracted, float4(1), reflection) * weight, dst);
     }
     """
 }
@@ -185,6 +189,7 @@ final class LensRenderer: @unchecked Sendable {
   let layer = CALayer()
   private let edges = (0..<4).map { _ in CALayer() }
   private var screen: NSScreen?
+  private var still: CGImage?
   private var stream: SCStream?
   private var connection: Task<Void, Never>?
   private var renderer: LensRenderer?
@@ -216,6 +221,19 @@ final class LensRenderer: @unchecked Sendable {
     }
   }
 
+  // Use the same source for the bevel and the selection. There must be
+  // no live stream peeking through a frozen frame.
+  func useStill(_ image: CGImage?) {
+    guard still !== image else { return }
+    disconnect()
+    retries = 0
+    still = image
+    if !target.isEmpty {
+      show(target)
+      start()
+    }
+  }
+
   func attach(to display: NSScreen) {
     screen = display
     if !target.isEmpty { start() }
@@ -240,7 +258,7 @@ final class LensRenderer: @unchecked Sendable {
       motion = nil
     }
     if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
-      if stream != nil || connection != nil { disconnect() }
+      if renderer != nil || stream != nil || connection != nil { disconnect() }
     } else {
       start()
     }
@@ -345,7 +363,7 @@ final class LensRenderer: @unchecked Sendable {
   private enum Failure: Error { case unavailable }
 
   private func start() {
-    guard let screen, stream == nil, connection == nil, retries < 3,
+    guard let screen, renderer == nil, stream == nil, connection == nil, retries < 3,
       !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
       let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
     else { return }
@@ -353,9 +371,33 @@ final class LensRenderer: @unchecked Sendable {
     let scale = screen.backingScaleFactor
     let delay = retries * 150
     let token = generation
+    let still = self.still
     connection = Task { [weak self] in
       do {
         if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+        if let still {
+          let (renderer, frame) = try await Task.detached {
+            var pixels: CVPixelBuffer?
+            let attributes: [CFString: Any] = [
+              kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+              kCVPixelBufferMetalCompatibilityKey: true,
+            ]
+            guard CVPixelBufferCreate(nil, Int(size.width), Int(size.height),
+              kCVPixelFormatType_32BGRA, attributes as CFDictionary, &pixels) == kCVReturnSuccess,
+              let pixels, let renderer = try LensRenderer(size: size, scale: scale)
+            else { throw Failure.unavailable }
+            CIContext().render(CIImage(cgImage: still), to: pixels,
+              bounds: CGRect(origin: .zero, size: size), colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+            return (renderer, LensRenderer.Frame(pixels: pixels))
+          }.value
+          try Task.checkCancellation()
+          guard let self, self.generation == token else { return }
+          self.connection = nil
+          self.renderer = renderer
+          self.desktop = frame
+          self.requestFrame()
+          return
+        }
         let list = try await ScreenCaptureKit.SCShareableContent.excludingDesktopWindows(
           false, onScreenWindowsOnly: false)
         try Task.checkCancellation()
@@ -432,6 +474,13 @@ final class LensRenderer: @unchecked Sendable {
     retries += 1
     show(target)
     start()
+  }
+
+  // Discard Metal completions for a different window. Continuous region
+  // drags still display completed frames while the next sample is pending.
+  func discardPreviousWindow() {
+    submission += 1
+    busy = false
   }
 
   private func clearFrame() {

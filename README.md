@@ -66,13 +66,19 @@ Pinch records HDR10 video in HEVC Main 10 with BT.2020 primaries and PQ transfer
 - The recording pill in the menu bar shows elapsed time and Stop when clicked. **⇧⌘5** and **⌃⌘Esc** also stop a recording. Click the timer to cancel a countdown.
 - Click a movie thumbnail to play, trim, share or delete it. Sweep right to dismiss. Hover pauses dismissal. Right-click for file actions. Stills open in the default viewer.
 
-### Live outline and privacy
+### Capture timing and privacy
 
-The screen stays live during selection. Pinch intercepts pointer input on each display. The rounded outline, colored HDR glow and refracted edges are only part of the selector. Capture uses the rectangular bounds of a single display, window or region.
+For a menu, tooltip or hover effect, display it first and press **⇧⌘4**. Wait for the crosshair, then drag around the area. Pinch takes a frame of each display before showing its selector. The selection and saved region use that same frame, even if the content underneath changes. To refresh the image, cancel and invoke the shortcut again.
 
-A narrow glass bevel bends the live desktop along the inside of the HDR outline. Pinch draws all four edges from the same frame and moves them together with the outline and shading. The center stays transparent, even during a resize.
+The toolbar also takes an initial frame so you can switch from recording to an immediate screenshot. With a timer, Pinch takes the screenshot at the end of the countdown. Recording stays live. Pinch can preserve foreground pixels, but apps that poll the pointer can still change their own state while you select.
 
-While the outline is visible, a temporary ScreenCaptureKit display stream supplies the glass effect. It excludes Pinch and audio, renders the inner border with Metal, and stops when selection closes. macOS can show its capture indicator during selection. Pinch keeps the preview in memory and saves no preview frames. **Reduce Transparency** disables the glass effect. **Reduce Motion** disables transitions.
+Window mode isolates a window. Immediate screenshots keep the original window order and bounds throughout selection. A two-point tolerance at shared edges prevents small pointer movements from switching targets. Click or press Return to confirm the highlight. Pinch also requests a separate image of the window under the pointer when the selector opens. It takes a fresh image if you choose a different window, change the window shadow or pointer setting, or if the original window image was unavailable. Use a region to include separate menus or popovers together with their parent window.
+
+The selector uses nonactivating panels. With existing Accessibility access, Pinch can intercept pointer input during selection to keep outside clicks from reaching transient menus. Otherwise the panels handle pointer input directly. Selection frames stay in memory and are discarded when the selector closes, except for the selected output. Pinch does not continuously capture the desktop while idle.
+
+Free selections have square corners and independent width and height. Window selections follow the outer silhouette measured from a shadowless window image. Until a contour is available, or if it cannot be read, Pinch uses the window bounds. Transparent interior details stay inside the selection.
+
+The white outline, faint color fringe, HDR glow and glass refraction appear only in the selector. The glass displaces detail without darkening solid colors. The four edges sample the frozen frame for immediate stills. For live selection a temporary ScreenCaptureKit stream excludes Pinch and audio and stops when selection closes. macOS can show its capture indicator during selection. **Reduce Transparency** disables the glass effect. **Reduce Motion** disables transitions.
 
 ## Build and release
 
