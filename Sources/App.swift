@@ -9,19 +9,18 @@ extension NSScreen {
   }
 }
 
-// Keep the whole drag on the selection surface even when the toolbar is key.
+// Keep the whole drag on the selection surface without activating Pinch.
 final class SelectionPanel: FloatingPanel {
   let selection: SelectionView
-  override var canBecomeKey: Bool { !styleMask.contains(.nonactivatingPanel) }
 
-  init(frame: CGRect, activates: Bool) {
+  init(frame: CGRect, activates: Bool = false) {
     let bounds = CGRect(origin: .zero, size: frame.size)
     selection = SelectionView(frame: bounds)
     super.init(frame, activates: activates)
     ignoresMouseEvents = false
     isMovable = false
     isMovableByWindowBackground = false
-    level = .init(rawValue: NSWindow.Level.mainMenu.rawValue + 4)
+    level = .init(rawValue: NSWindow.Level.screenSaver.rawValue - 2)
     // The clear center is visual only. Keep a continuous hit surface across the
     // display, independent of the moving mask, including when the mask is hidden.
     isOpaque = false
@@ -88,11 +87,181 @@ final class SelectionPanel: FloatingPanel {
   }
 }
 
+@_silgen_name("CGSMainConnectionID")
+private func CGSMainConnectionID() -> Int32
+
+@_silgen_name("CGSSetConnectionProperty")
+private func CGSSetConnectionProperty(
+  _ cid: Int32, _ target: Int32, _ key: CFString, _ value: CFTypeRef
+) -> Int32
+
+private func enableBackgroundCursor() {
+  let cid = CGSMainConnectionID()
+  _ = CGSSetConnectionProperty(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+}
+
+// When System & App Protection Override (Accessibility) is granted, swallow
+// pointer events destined for the selection surface before WindowServer
+// broadcasts them to other apps' global monitors (which NSMenu context menus
+// and transient popovers use to dismiss on outside clicks) and keep
+// SelectionPanel click-through so WindowServer never sends mouseExited to
+// hovered controls underneath.
+@MainActor private final class PointerTap {
+  private var tap: CFMachPort?
+  private var source: CFRunLoopSource?
+  private weak var activePanel: SelectionPanel?
+  private var systemCursorHidden = false
+  var isPaused = false {
+    didSet {
+      if isPaused { setSystemCursorHidden(false) }
+    }
+  }
+  var panels: () -> [SelectionPanel] = { [] }
+  var excludedFrame: () -> CGRect? = { nil }
+
+  func setSystemCursorHidden(_ hidden: Bool) {
+    guard hidden != systemCursorHidden else { return }
+    systemCursorHidden = hidden
+    if hidden {
+      CGDisplayHideCursor(CGMainDisplayID())
+    } else {
+      CGDisplayShowCursor(CGMainDisplayID())
+    }
+  }
+
+  @discardableResult
+  func start() -> Bool {
+    if tap != nil { return true }
+    let types: [CGEventType] = [
+      .mouseMoved,
+      .leftMouseDown, .leftMouseDragged, .leftMouseUp,
+      .rightMouseDown, .rightMouseDragged, .rightMouseUp,
+      .otherMouseDown, .otherMouseDragged, .otherMouseUp,
+      .scrollWheel,
+    ]
+    let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+    guard
+      let port = CGEvent.tapCreate(
+        tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+        eventsOfInterest: mask,
+        callback: { _, type, event, info in
+          guard let info else { return Unmanaged.passUnretained(event) }
+          let me = Unmanaged<PointerTap>.fromOpaque(info).takeUnretainedValue()
+          return MainActor.assumeIsolated {
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+              if let port = me.tap { CGEvent.tapEnable(tap: port, enable: true) }
+              return Unmanaged.passUnretained(event)
+            }
+            return me.consume(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
+          }
+        },
+        userInfo: Unmanaged.passUnretained(self).toOpaque())
+    else { return false }
+    let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+    CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+    CGEvent.tapEnable(tap: port, enable: true)
+    tap = port
+    source = runLoopSource
+    setSystemCursorHidden(true)
+    return true
+  }
+
+  func stop() {
+    activePanel = nil
+    setSystemCursorHidden(false)
+    if let port = tap {
+      CGEvent.tapEnable(tap: port, enable: false)
+      CFMachPortInvalidate(port)
+    }
+    if let runLoopSource = source {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+    }
+    tap = nil
+    source = nil
+  }
+
+  deinit {
+    if systemCursorHidden { CGDisplayShowCursor(CGMainDisplayID()) }
+    if let port = tap { CFMachPortInvalidate(port) }
+  }
+
+  private func consume(type: CGEventType, event: CGEvent) -> Bool {
+    guard !isPaused, let primary = NSScreen.screens.first else { return false }
+    let screenPoint = CGPoint(x: event.location.x, y: primary.frame.maxY - event.location.y)
+    let overToolbar = excludedFrame()?.contains(screenPoint) == true
+
+    switch type {
+    case .mouseMoved:
+      if overToolbar && activePanel == nil {
+        for p in panels() { p.selection.hideVirtualCursor() }
+        setSystemCursorHidden(false)
+        NSCursor.arrow.set()
+        return false
+      }
+      let all = panels()
+      guard let panel = all.first(where: { $0.frame.contains(screenPoint) }) ?? all.first else {
+        return false
+      }
+      setSystemCursorHidden(true)
+      for p in all where p !== panel { p.selection.hideVirtualCursor() }
+      dispatch(.mouseMoved, at: screenPoint, to: panel, from: event)
+      return true
+    case .leftMouseDown:
+      if overToolbar {
+        activePanel = nil
+        return false
+      }
+      let all = panels()
+      guard let panel = all.first(where: { $0.frame.contains(screenPoint) }) ?? all.first else {
+        return false
+      }
+      setSystemCursorHidden(true)
+      activePanel = panel
+      dispatch(.leftMouseDown, at: screenPoint, to: panel, from: event)
+      return true
+    case .leftMouseDragged:
+      guard let panel = activePanel else { return false }
+      setSystemCursorHidden(true)
+      dispatch(.leftMouseDragged, at: screenPoint, to: panel, from: event)
+      return true
+    case .leftMouseUp:
+      guard let panel = activePanel else { return false }
+      activePanel = nil
+      dispatch(.leftMouseUp, at: screenPoint, to: panel, from: event)
+      return true
+    default:
+      return !overToolbar || activePanel != nil
+    }
+  }
+
+  private func dispatch(
+    _ kind: NSEvent.EventType, at screenPoint: CGPoint, to panel: SelectionPanel,
+    from event: CGEvent
+  ) {
+    var flags: NSEvent.ModifierFlags = []
+    if event.flags.contains(.maskShift) { flags.insert(.shift) }
+    if event.flags.contains(.maskControl) { flags.insert(.control) }
+    if event.flags.contains(.maskAlternate) { flags.insert(.option) }
+    if event.flags.contains(.maskCommand) { flags.insert(.command) }
+    let clicks =
+      kind == .mouseMoved ? 0 : max(1, Int(event.getIntegerValueField(.mouseEventClickState)))
+    let local = panel.convertPoint(fromScreen: screenPoint)
+    guard
+      let nsEvent = NSEvent.mouseEvent(
+        with: kind, location: local, modifierFlags: flags,
+        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+        context: nil, eventNumber: Int(event.getIntegerValueField(.mouseEventNumber)),
+        clickCount: clicks, pressure: (kind == .leftMouseDown || kind == .leftMouseDragged) ? 1 : 0)
+    else { return }
+    panel.sendEvent(nsEvent)
+  }
+}
+
 private final class Surface {
   let screen: NSScreen
   let panel: SelectionPanel
   let view: SelectionView
-  @MainActor init(_ screen: NSScreen, activates: Bool) {
+  @MainActor init(_ screen: NSScreen, activates: Bool = false) {
     self.screen = screen
     panel = SelectionPanel(frame: screen.frame, activates: activates)
     view = panel.selection
@@ -111,6 +280,8 @@ private final class Surface {
   private var windowTracking: Task<Void, Never>?
   private var previousApp: NSRunningApplication?
   private var monitor: Any?
+  private let pointerTap = PointerTap()
+  private var optionsMenuOpen = false
   private(set) var selectedWindowID: CGWindowID?
   var recorder: RecordingSession?
   var waiting: Task<Void, Never>?
@@ -183,8 +354,20 @@ private final class Surface {
     case 1: toggle()
     case 2: stop()
     case let id where Self.pickerKeys[id] != nil:
-      guard selectionShortcut != nil, let key = Self.pickerKeys[id] else { return }
+      guard !surfaces.isEmpty, NSApp.modalWindow == nil, let key = Self.pickerKeys[id] else {
+        return
+      }
       handlePickerKey(key.code, shift: key.modifiers == shiftKey)
+    case let id where Self.toolbarKeys[id] != nil:
+      guard !surfaces.isEmpty, selectionShortcut == nil, NSApp.modalWindow == nil,
+        let key = Self.toolbarKeys[id]
+      else { return }
+      if key.code == kVK_ANSI_Q && key.modifiers == cmdKey {
+        hide()
+        NSApp.terminate(nil)
+      } else {
+        handlePickerKey(key.code, shift: key.modifiers == shiftKey)
+      }
     default:
       guard let binding = hotkeys.services[id], let shortcut = Shortcut(binding.action) else { return }
       perform(shortcut, at: NSEvent.mouseLocation)
@@ -192,6 +375,7 @@ private final class Surface {
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    enableBackgroundCursor()
     prefs.register(defaults: [
       "hdr": true, "kind": 5, "remember": true,
       "thumbnail": true,
@@ -221,6 +405,7 @@ private final class Surface {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    pointerTap.stop()
     shortcutRefresh?.invalidate()
   }
 
@@ -354,6 +539,38 @@ private final class Surface {
     return Dictionary(uniqueKeysWithValues: keys.enumerated().map { (UInt32(100 + $0.offset), $0.element) })
   }()
 
+  private static let toolbarKeys: [UInt32: ServiceKey] = [
+    200: ServiceKey(code: kVK_Tab, modifiers: 0),
+    201: ServiceKey(code: kVK_Tab, modifiers: shiftKey),
+    202: ServiceKey(code: kVK_ANSI_Q, modifiers: cmdKey),
+  ]
+
+  private func bindSelectionKeys() {
+    for (id, key) in Self.pickerKeys {
+      hotkeys.bind(id, key.code, key.modifiers)
+    }
+    if selectionShortcut == nil {
+      for (id, key) in Self.toolbarKeys {
+        hotkeys.bind(id, key.code, key.modifiers)
+      }
+    }
+  }
+
+  private func releaseSelectionKeys() {
+    for id in Self.pickerKeys.keys { hotkeys.release(id) }
+    for id in Self.toolbarKeys.keys { hotkeys.release(id) }
+  }
+
+  private func setOptionsMenuOpen(_ open: Bool) {
+    optionsMenuOpen = open
+    pointerTap.isPaused = open
+    if open {
+      releaseSelectionKeys()
+    } else if !surfaces.isEmpty {
+      bindSelectionKeys()
+    }
+  }
+
   @discardableResult
   private func handlePickerKey(_ code: Int, shift: Bool) -> Bool {
     let step: CGFloat = shift ? 10 : 1
@@ -385,10 +602,17 @@ private final class Surface {
     else { return }
     selectionShortcut = shortcut
     thumbnail.close()
-    previousApp = shortcut == nil ? NSWorkspace.shared.frontmostApplication : nil
+    previousApp = nil
+    enableBackgroundCursor()
+    pointerTap.panels = { [weak self] in self?.surfaces.map(\.panel) ?? [] }
+    pointerTap.excludedFrame = { [weak self] in self?.barWindow?.frame }
+    pointerTap.isPaused = false
+    let tapActive = pointerTap.start()
     for s in NSScreen.screens {
-      let layer = Surface(s, activates: shortcut == nil)
+      let layer = Surface(s, activates: false)
+      layer.panel.ignoresMouseEvents = tapActive
       let view = layer.view
+      view.virtualCursor = tapActive
       let saved = NSRectFromString(prefs.string(forKey: "region.\(s.displayID)") ?? "")
       let bounds = view.bounds
       view.captureOnRelease = shortcut != nil
@@ -430,14 +654,10 @@ private final class Surface {
     monitorSelectionKeys()
     if shortcut == nil {
       showToolbar(on: screen)
-      NSApp.activate()
-      current?.panel.makeKey()
-    } else {
-      for (id, key) in Self.pickerKeys {
-        hotkeys.bind(id, key.code, key.modifiers)
-      }
     }
+    bindSelectionKeys()
     refresh()
+    current?.view.refreshCursor()
   }
 
   private func showToolbar(on screen: NSScreen) {
@@ -446,14 +666,15 @@ private final class Surface {
     toolbar.dismiss = { [weak self] in self?.hide() }
     toolbar.choose = { [weak self] in self?.kind = $0 }
     toolbar.menuProvider = { [weak self] in self?.options() ?? NSMenu() }
+    toolbar.onMenuOpen = { [weak self] open in self?.setOptionsMenuOpen(open) }
     bar = toolbar
     let size = toolbar.frame.size
     let y = max(screen.frame.minY + 36, screen.visibleFrame.minY + 40)
     let rect = CGRect(
       x: (screen.frame.midX - size.width / 2).rounded(), y: y, width: size.width,
       height: size.height)
-    let panel = FloatingPanel(rect, shadow: true, activates: true)
-    panel.level = .init(rawValue: NSWindow.Level.mainMenu.rawValue + 6)
+    let panel = FloatingPanel(rect, shadow: true, activates: false)
+    panel.level = .screenSaver
     panel.contentView = toolbar
     panel.isMovableByWindowBackground = true
     barWindow = panel
@@ -510,7 +731,9 @@ private final class Surface {
   func hide(restoreFocus: Bool = true) {
     if let monitor { NSEvent.removeMonitor(monitor) }
     monitor = nil
-    for id in Self.pickerKeys.keys { hotkeys.release(id) }
+    pointerTap.stop()
+    optionsMenuOpen = false
+    releaseSelectionKeys()
     selectionShortcut = nil
     stopWindowTracking()
     barWindow?.orderOut(nil)
@@ -522,6 +745,7 @@ private final class Surface {
     }
     surfaces.removeAll()
     current = nil
+    NSCursor.arrow.set()
     if restoreFocus, NSApp.isActive, let previousApp, !previousApp.isTerminated,
       previousApp.processIdentifier != getpid()
     {

@@ -1,7 +1,7 @@
 import AppKit
 
 class FloatingPanel: NSPanel {
-  override var canBecomeKey: Bool { true }
+  override var canBecomeKey: Bool { !styleMask.contains(.nonactivatingPanel) }
   override var canBecomeMain: Bool { false }
   init(_ frame: CGRect, shadow: Bool = false, activates: Bool = false) {
     super.init(
@@ -160,6 +160,7 @@ final class Toolbar: NSVisualEffectView {
   var run: (() -> Void)?
   var dismiss: (() -> Void)?
   var menuProvider: (() -> NSMenu)?
+  var onMenuOpen: ((Bool) -> Void)?
   override var mouseDownCanMoveWindow: Bool { true }
   override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
   init(kind: Int, hdr: Bool) {
@@ -192,6 +193,8 @@ final class Toolbar: NSVisualEffectView {
     options = ToolButton(CGRect(x: 382, y: 7, width: 78, height: 36), role: 6, label: "Options") {
       [weak self] in
       guard let self, let menu = self.menuProvider?() else { return }
+      self.onMenuOpen?(true)
+      defer { self.onMenuOpen?(false) }
       menu.popUp(positioning: nil, at: CGPoint(x: 0, y: -5), in: self.options)
     }
     addSubview(options)

@@ -13,6 +13,9 @@ final class SelectionView: NSView {
       badge.isHidden = true
       layer.addSublayer(badge)
       outline = SelectionOutline(in: layer)
+      cursorLayer.isHidden = true
+      cursorLayer.zPosition = 1000
+      layer.addSublayer(cursorLayer)
     }
   }
   required init?(coder: NSCoder) { fatalError() }
@@ -46,6 +49,7 @@ final class SelectionView: NSView {
   var onHover: ((CGPoint) -> Void)?
   var onDetach: (() -> Void)?
   var captureOnRelease = false
+  var virtualCursor = false
   var onChoose: (() -> Void)?
   var onChange: ((CGRect) -> Void)?
   var onCommit: ((CGRect) -> Void)?
@@ -132,6 +136,11 @@ final class SelectionView: NSView {
   }
 
   private let badge = CALayer()
+  private let cursorLayer = CALayer()
+  private weak var renderedCursor: NSCursor?
+  private var renderedCursorScale: CGFloat = 0
+  private var renderedCursorHotSpot: CGPoint = .zero
+  private var renderedCursorSize: CGSize = .zero
   private var label = "" as NSString
   private let attributes: [NSAttributedString.Key: Any] = [
     .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
@@ -242,6 +251,7 @@ final class SelectionView: NSView {
     case .resize(let handle):
       setUserSelection(resized(gesture.original, from: handle, dx: dx, dy: dy))
     }
+    if virtualCursor { updateCursor(at: point) }
     updateBadge()
   }
 
@@ -325,22 +335,73 @@ final class SelectionView: NSView {
     return nil
   }
 
-  private func updateCursor(at point: CGPoint) {
-    guard bounds.contains(point) else { return }
+  override func resetCursorRects() {
+    super.resetCursorRects()
+    if isRegion { addCursorRect(bounds, cursor: .crosshair) }
+  }
+
+  func hideVirtualCursor() {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    cursorLayer.isHidden = true
+    CATransaction.commit()
+  }
+
+  func refreshCursor() {
+    window?.invalidateCursorRects(for: self)
+    guard let window else { return }
+    updateCursor(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
+  }
+
+  private func desiredCursor(at point: CGPoint) -> NSCursor {
     guard isRegion else {
-      (isWindow ? NSCursor.pointingHand : NSCursor.arrow).set()
-      return
+      return isWindow ? .pointingHand : .arrow
     }
     if let gesture {
       switch gesture.edit {
-      case .redraw: NSCursor.crosshair.set()
-      case .move: NSCursor.closedHand.set()
-      case .resize(let handle): handle.cursor.set()
+      case .redraw: return .crosshair
+      case .move: return .closedHand
+      case .resize(let handle): return handle.cursor
       }
     } else if let handle = handle(at: point) {
-      handle.cursor.set()
+      return handle.cursor
     } else {
-      (selection.contains(point) ? NSCursor.openHand : NSCursor.crosshair).set()
+      return .crosshair
+    }
+  }
+
+  private func updateCursor(at point: CGPoint) {
+    guard bounds.contains(point) else {
+      if virtualCursor { hideVirtualCursor() }
+      return
+    }
+    let cursor = desiredCursor(at: point)
+    if virtualCursor {
+      let scale = window?.backingScaleFactor ?? 2
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      if renderedCursor !== cursor || renderedCursorScale != scale {
+        let image = cursor.image
+        var rect = CGRect(origin: .zero, size: image.size)
+        if let cg = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+          cursorLayer.contents = cg
+          cursorLayer.contentsScale = scale
+          cursorLayer.bounds = CGRect(origin: .zero, size: image.size)
+          renderedCursor = cursor
+          renderedCursorScale = scale
+          renderedCursorHotSpot = cursor.hotSpot
+          renderedCursorSize = image.size
+        }
+      }
+      cursorLayer.anchorPoint = CGPoint(
+        x: renderedCursorSize.width > 0 ? renderedCursorHotSpot.x / renderedCursorSize.width : 0.5,
+        y: renderedCursorSize.height > 0
+          ? (renderedCursorSize.height - renderedCursorHotSpot.y) / renderedCursorSize.height : 0.5)
+      cursorLayer.position = point
+      cursorLayer.isHidden = false
+      CATransaction.commit()
+    } else {
+      cursor.set()
     }
   }
 

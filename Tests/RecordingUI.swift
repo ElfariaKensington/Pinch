@@ -396,7 +396,11 @@ import ScreenCaptureKit
     precondition(
       !panel.isOpaque && panel.backgroundColor!.alphaComponent > 0
         && panel.backgroundColor!.alphaComponent < 0.1)
-    precondition(!panel.styleMask.contains(.nonactivatingPanel))
+    precondition(panel.styleMask.contains(.nonactivatingPanel))
+    precondition(!panel.canBecomeKey && !panel.isKeyWindow)
+    precondition(bar.styleMask.contains(.nonactivatingPanel))
+    precondition(!bar.canBecomeKey && !bar.isKeyWindow)
+    precondition(panel.level.rawValue > NSWindow.Level.popUpMenu.rawValue)
     precondition(panel.level.rawValue < bar.level.rawValue)
     let inside = NSPoint(x: view.selection.midX, y: view.selection.midY)
     let outside = NSPoint(x: 12, y: 12)
