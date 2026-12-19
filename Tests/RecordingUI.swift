@@ -24,7 +24,16 @@ import ScreenCaptureKit
     clear.alphaValue = 0.2
     clear.ignoresMouseEvents = true
     defer { for window in [clear, front, rear] { window.orderOut(nil) } }
-    try await Task.sleep(for: .seconds(30))
+    let signal = CommandLine.arguments[2]
+    for _ in 0..<1200 {
+      if FileManager.default.fileExists(atPath: signal) {
+        front.backgroundColor = .systemBlue
+        front.display()
+        try await Task.sleep(for: .seconds(5))
+        return
+      }
+      try await Task.sleep(for: .milliseconds(25))
+    }
   }
 
   @MainActor static func waitForPanel() async throws {
@@ -32,7 +41,7 @@ import ScreenCaptureKit
       if NSApp.windows.contains(where: { $0.isVisible && $0 is SelectionPanel }) { return }
       try await Task.sleep(for: .milliseconds(20))
     }
-    throw Problem("No selection panel after frame preparation.")
+    throw Problem("No live selection panel.")
   }
 
   @MainActor static func testServiceKeys(_ delegate: App, services: [[String: Any]]) async throws {
@@ -122,7 +131,9 @@ import ScreenCaptureKit
   @MainActor static func testDestinations(_ delegate: App, directory: URL) async throws {
     let fixture = Process()
     fixture.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-    fixture.arguments = ["--window-fixture"]
+    let signal = directory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: signal) }
+    fixture.arguments = ["--window-fixture", signal.path]
     try fixture.run()
     defer { if fixture.isRunning { fixture.terminate() } }
     var targets: [SCWindow] = []
@@ -146,7 +157,11 @@ import ScreenCaptureKit
         with: type, location: panel.convertPoint(fromScreen: point), modifierFlags: [],
         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
         context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
-      panel.sendEvent(event)
+      if type == .mouseMoved && panel.selection.virtualCursor {
+        panel.selection.trackMove(event)
+      } else {
+        panel.sendEvent(event)
+      }
     }
     let board = NSPasteboard.withUniqueName()
     delegate.screenshotPasteboard = board
@@ -321,24 +336,45 @@ import ScreenCaptureKit
     precondition(FileManager.default.fileExists(atPath: recording.destination.path))
     print("Verified direct window recording and screen and region recording dispatch.")
 
-    // The real window is gone by mouse-up. The saved pixels must still be
-    // the original opaque orange panel, including on the clipboard path.
-    let frozen = try await picker("clipboard:2")
-    fixture.terminate()
-    for _ in 0..<60 {
-      if !fixture.isRunning { break }
-      try await Task.sleep(for: .milliseconds(25))
+    // Change the source *during* the drag. Verify the visible center and
+    // clipboard separately so a stale backdrop or cached export both fail.
+    let live = try await picker("clipboard:2")
+    let end = CGPoint(x: overlap.x + 80, y: overlap.y + 68)
+    let sampleArea = CGRect(x: overlap.x + 36, y: top - overlap.y - 38, width: 8, height: 8)
+    func pixel(_ image: CGImage) throws -> NSColor {
+      let rep = NSBitmapImageRep(cgImage: image)
+      guard let color = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.usingColorSpace(.sRGB)
+      else { throw Problem("Missing region pixels") }
+      return color
     }
-    precondition(!fixture.isRunning)
-    try await Task.sleep(for: .milliseconds(150))
-    drag(overlap, in: frozen)
+    func preview() async throws -> NSColor {
+      let config = SCScreenshotConfiguration()
+      config.showsCursor = false
+      config.dynamicRange = .sdr
+      let result = try await SCScreenshotManager.captureScreenshot(rect: sampleArea, configuration: config)
+      guard let image = result.sdrImage else { throw Problem("Missing preview") }
+      return try pixel(image)
+    }
+    send(.leftMouseDown, overlap, to: live)
+    send(.leftMouseDragged, end, to: live)
+    try await Task.sleep(for: .milliseconds(130))
+    let start = try await preview()
+    precondition(start.redComponent > start.blueComponent)
+    try Data().write(to: signal)
+    var changed = false
+    for _ in 0..<20 {
+      try await Task.sleep(for: .milliseconds(50))
+      let sample = try await preview()
+      if sample.blueComponent > sample.redComponent + 0.3 { changed = true; break }
+    }
+    precondition(changed, "Selection must show the new color during the drag")
+    send(.leftMouseUp, end, to: live)
     try await waitForCapture()
-    guard let data = NSImage(pasteboard: board)?.tiffRepresentation,
-      let rep = NSBitmapImageRep(data: data),
-      let sample = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.usingColorSpace(.sRGB)
-    else { throw Problem("Missing frozen region pixels") }
-    precondition(sample.redComponent > 0.8 && sample.blueComponent < 0.5)
-    print("Verified original pixels after the source process terminated.")
+    guard let image = NSImage(pasteboard: board)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    else { throw Problem("Missing live region pixels") }
+    let savedPixel = try pixel(image)
+    precondition(savedPixel.blueComponent > savedPixel.redComponent + 0.3)
+    print("Verified live preview and final pixels after a color change during the drag.")
   }
 
   @MainActor static func main() async throws {
@@ -524,7 +560,14 @@ import ScreenCaptureKit
         with: .mouseMoved, location: inside, modifierFlags: [],
         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
         context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
-      panel.sendEvent(move)
+      if view.virtualCursor {
+        let count = hoverPoints.count
+        panel.sendEvent(move)
+        precondition(hoverPoints.count == count, "AppKit must not override the virtual pointer")
+        view.trackMove(move)
+      } else {
+        panel.sendEvent(move)
+      }
       precondition(hoverPoints.last == inside && !panel.isOpaque && panel.ignoresMouseEvents == view.virtualCursor)
     }
     precondition(hoverPoints.count == 6)

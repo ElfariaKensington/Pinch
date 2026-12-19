@@ -1,5 +1,4 @@
 import AppKit
-import CoreImage
 import IOSurface
 import Metal
 import ScreenCaptureKit
@@ -189,7 +188,6 @@ final class LensRenderer: @unchecked Sendable {
   let layer = CALayer()
   private let edges = (0..<4).map { _ in CALayer() }
   private var screen: NSScreen?
-  private var still: CGImage?
   private var stream: SCStream?
   private var connection: Task<Void, Never>?
   private var renderer: LensRenderer?
@@ -218,19 +216,6 @@ final class LensRenderer: @unchecked Sendable {
       edge.minificationFilter = .nearest
       edge.magnificationFilter = .nearest
       layer.addSublayer(edge)
-    }
-  }
-
-  // Use the same source for the bevel and the selection. There must be
-  // no live stream peeking through a frozen frame.
-  func useStill(_ image: CGImage?) {
-    guard still !== image else { return }
-    disconnect()
-    retries = 0
-    still = image
-    if !target.isEmpty {
-      show(target)
-      start()
     }
   }
 
@@ -371,33 +356,9 @@ final class LensRenderer: @unchecked Sendable {
     let scale = screen.backingScaleFactor
     let delay = retries * 150
     let token = generation
-    let still = self.still
     connection = Task { [weak self] in
       do {
         if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
-        if let still {
-          let (renderer, frame) = try await Task.detached {
-            var pixels: CVPixelBuffer?
-            let attributes: [CFString: Any] = [
-              kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
-              kCVPixelBufferMetalCompatibilityKey: true,
-            ]
-            guard CVPixelBufferCreate(nil, Int(size.width), Int(size.height),
-              kCVPixelFormatType_32BGRA, attributes as CFDictionary, &pixels) == kCVReturnSuccess,
-              let pixels, let renderer = try LensRenderer(size: size, scale: scale)
-            else { throw Failure.unavailable }
-            CIContext().render(CIImage(cgImage: still), to: pixels,
-              bounds: CGRect(origin: .zero, size: size), colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
-            return (renderer, LensRenderer.Frame(pixels: pixels))
-          }.value
-          try Task.checkCancellation()
-          guard let self, self.generation == token else { return }
-          self.connection = nil
-          self.renderer = renderer
-          self.desktop = frame
-          self.requestFrame()
-          return
-        }
         let list = try await ScreenCaptureKit.SCShareableContent.excludingDesktopWindows(
           false, onScreenWindowsOnly: false)
         try Task.checkCancellation()

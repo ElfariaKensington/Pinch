@@ -13,29 +13,23 @@ struct WindowContour {
     return path.copy(using: &transform) ?? CGPath(rect: rect, transform: nil)
   }
 
-  static func measure(id: CGWindowID, preview: CGImage?) async throws -> WindowContour? {
-    let image: CGImage
-    if let preview {
-      image = preview
-    } else {
-      // Avoid sampling every window the pointer crosses in a fast sweep.
-      try await Task.sleep(for: .milliseconds(35))
-      let list = try await ScreenCaptureKit.SCShareableContent.excludingDesktopWindows(
-        true, onScreenWindowsOnly: true)
-      try Task.checkCancellation()
-      guard let window = list.windows.first(where: { $0.windowID == id }) else { return nil }
-      let config = SCScreenshotConfiguration()
-      config.includeChildWindows = false
-      config.ignoreShadows = true
-      config.showsCursor = false
-      config.dynamicRange = .sdr
-      let output = try await SCScreenshotManager.captureScreenshot(
-        contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
-      guard let standard = output.sdrImage else { return nil }
-      image = standard
-    }
+  static func measure(id: CGWindowID) async throws -> WindowContour? {
+    // Avoid sampling every window the pointer crosses in a fast sweep.
+    try await Task.sleep(for: .milliseconds(35))
+    let list = try await ScreenCaptureKit.SCShareableContent.excludingDesktopWindows(
+      true, onScreenWindowsOnly: true)
     try Task.checkCancellation()
-    return trace(image)
+    guard let window = list.windows.first(where: { $0.windowID == id }) else { return nil }
+    let config = SCScreenshotConfiguration()
+    config.includeChildWindows = false
+    config.ignoreShadows = true
+    config.showsCursor = false
+    config.dynamicRange = .sdr
+    let output = try await SCScreenshotManager.captureScreenshot(
+      contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
+    try Task.checkCancellation()
+    guard let standard = output.sdrImage else { return nil }
+    return trace(standard)
   }
 
   // Sample the alpha channel without assuming a specific byte order or

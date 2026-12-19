@@ -34,9 +34,7 @@ final class SelectionView: NSView {
       isDragging = false
       updateBadge()
       refreshOutline(duration: 0.18)
-      if let window {
-        updateCursor(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
-      }
+      refreshCursor()
     }
   }
 
@@ -165,6 +163,8 @@ final class SelectionView: NSView {
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
     if let mouseTracking { removeTrackingArea(mouseTracking) }
+    mouseTracking = nil
+    guard !virtualCursor else { return }
     let area = NSTrackingArea(
       rect: .zero,
       options: [.inVisibleRect, .activeAlways, .mouseMoved, .mouseEnteredAndExited, .cursorUpdate],
@@ -185,7 +185,7 @@ final class SelectionView: NSView {
   override var mouseDownCanMoveWindow: Bool { false }
 
   override func cursorUpdate(with event: NSEvent) {
-    updateCursor(at: localPoint(for: event))
+    if !virtualCursor { updateCursor(at: localPoint(for: event)) }
   }
 
   override func mouseEntered(with event: NSEvent) {
@@ -199,6 +199,12 @@ final class SelectionView: NSView {
   }
 
   override func mouseMoved(with event: NSEvent) {
+    // AppKit can echo motion at the underlying control. Only the tap knows
+    // the selection cursor's location when using a virtual cursor.
+    if !virtualCursor { trackMove(event) }
+  }
+
+  func trackMove(_ event: NSEvent) {
     let point = localPoint(for: event)
     onHover?(point)
     updateCursor(at: point)
@@ -288,9 +294,7 @@ final class SelectionView: NSView {
   func nudge(dx: CGFloat, dy: CGFloat) {
     guard isRegion, !selection.isEmpty else { return }
     setUserSelection(moved(selection, dx: dx, dy: dy))
-    if let window {
-      updateCursor(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
-    }
+    refreshCursor()
   }
 
   private func setUserSelection(_ rect: CGRect) {
@@ -367,7 +371,11 @@ final class SelectionView: NSView {
   func refreshCursor() {
     window?.invalidateCursorRects(for: self)
     guard let window else { return }
-    updateCursor(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    if virtualCursor, !cursorLayer.isHidden {
+      updateCursor(at: cursorLayer.position)
+    } else {
+      updateCursor(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    }
   }
 
   private func desiredCursor(at point: CGPoint) -> NSCursor {

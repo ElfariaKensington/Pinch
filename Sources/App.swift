@@ -12,16 +12,6 @@ extension NSScreen {
 // Keep the whole drag on the selection surface without activating Pinch.
 final class SelectionPanel: FloatingPanel {
   let selection: SelectionView
-  private let backdrop = CALayer()
-
-  func display(_ image: CGImage?) {
-    guard (backdrop.contents as AnyObject?) !== image else { return }
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    backdrop.contents = image
-    CATransaction.commit()
-    selection.glass?.useStill(image)
-  }
 
   init(frame: CGRect, activates: Bool = false) {
     let bounds = CGRect(origin: .zero, size: frame.size)
@@ -38,9 +28,6 @@ final class SelectionPanel: FloatingPanel {
     let host = NSView(frame: bounds)
     host.wantsLayer = true
     host.layer?.preferredDynamicRange = .high
-    backdrop.frame = bounds
-    backdrop.preferredDynamicRange = .high
-    host.layer?.addSublayer(backdrop)
     host.addSubview(selection)
     contentView = host
   }
@@ -75,20 +62,26 @@ private func enableBackgroundCursor() {
   _ = CGSSetConnectionProperty(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
 }
 
-// When System & App Protection Override (Accessibility) is granted, swallow
-// pointer events destined for the selection surface before WindowServer
-// broadcasts them to other apps' global monitors (which NSMenu context menus
-// and transient popovers use to dismiss on outside clicks) and keep
-// SelectionPanel click-through so WindowServer never sends mouseExited to
-// hovered controls underneath.
+// When System & App Protection Override (Accessibility) is granted, freeze and
+// hide the real OS cursor at its starting position and render a virtual cursor
+// for selection. Swallow pointer events before WindowServer delivers them to
+// underlying apps so hovered controls, tooltips, and NSMenu highlights stay
+// untouched, then warp, unfreeze, and reveal the OS cursor at the virtual
+// cursor's position when ending.
 @MainActor private final class PointerTap {
   private var tap: CFMachPort?
   private var source: CFRunLoopSource?
   private weak var activePanel: SelectionPanel?
+  private var position = CGPoint.zero
+  private var displays: [CGRect] = []
+  private var handoffTimeout: Task<Void, Never>?
   private var systemCursorHidden = false
+  private var systemCursorFrozen = false
   var isPaused = false {
     didSet {
-      if isPaused { setSystemCursorHidden(false) }
+      if isPaused {
+        releaseSystemCursor(warp: true)
+      }
     }
   }
   var panels: () -> [SelectionPanel] = { [] }
@@ -104,8 +97,24 @@ private func enableBackgroundCursor() {
     }
   }
 
+  func setSystemCursorFrozen(_ frozen: Bool) {
+    guard frozen != systemCursorFrozen else { return }
+    systemCursorFrozen = frozen
+    CGAssociateMouseAndMouseCursorPosition(frozen ? 0 : 1)
+  }
+
+  private func releaseSystemCursor(warp: Bool) {
+    for p in panels() { p.selection.hideVirtualCursor() }
+    if systemCursorFrozen {
+      if warp { CGWarpMouseCursorPosition(position) }
+      setSystemCursorFrozen(false)
+    }
+    setSystemCursorHidden(false)
+  }
+
   @discardableResult
   func start() -> Bool {
+    finishCapture()
     if tap != nil { return true }
     guard AXIsProcessTrusted() else { return false }
     let types: [CGEventType] = [
@@ -138,13 +147,31 @@ private func enableBackgroundCursor() {
     CGEvent.tapEnable(tap: port, enable: true)
     tap = port
     source = runLoopSource
+    position = CGEvent(source: nil)?.location ?? .zero
+    displays = NSScreen.screens.map { CGDisplayBounds($0.displayID) }
+    setSystemCursorFrozen(true)
     setSystemCursorHidden(true)
     return true
   }
 
-  func stop() {
+  func finishCapture() {
+    if handoffTimeout != nil { stop() }
+  }
+
+  func stop(afterExposure: Bool = false) {
     activePanel = nil
-    setSystemCursorHidden(false)
+    for p in panels() { p.selection.hideVirtualCursor() }
+    // Keep the original cursor frozen and hidden at its starting point while
+    // ScreenCaptureKit samples the live desktop. Bound the wait if capture stalls.
+    if afterExposure, systemCursorFrozen {
+      handoffTimeout = Task { [weak self] in
+        do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+        self?.finishCapture()
+      }
+      return
+    }
+    handoffTimeout?.cancel()
+    handoffTimeout = nil
     if let port = tap {
       CGEvent.tapEnable(tap: port, enable: false)
       CFMachPortInvalidate(port)
@@ -154,30 +181,70 @@ private func enableBackgroundCursor() {
     }
     tap = nil
     source = nil
+    releaseSystemCursor(warp: true)
   }
 
   deinit {
+    if systemCursorFrozen { CGAssociateMouseAndMouseCursorPosition(1) }
     if systemCursorHidden { CGDisplayShowCursor(CGMainDisplayID()) }
     if let port = tap { CFMachPortInvalidate(port) }
   }
 
+  private func selectionPoint(_ event: CGEvent) -> CGPoint {
+    let actual = event.location
+    guard systemCursorFrozen else {
+      position = actual
+      return position
+    }
+    guard event.type == .mouseMoved || event.type == .leftMouseDragged else {
+      return position
+    }
+    if event.getIntegerValueField(.eventSourceUnixProcessID) != 0 {
+      position = actual
+    } else {
+      let dx = event.getDoubleValueField(.mouseEventDeltaX)
+      let dy = event.getDoubleValueField(.mouseEventDeltaY)
+      guard dx != 0 || dy != 0 else { return position }
+      let proposed = CGPoint(x: position.x + dx, y: position.y + dy)
+      if displays.contains(where: { $0.contains(proposed) }) {
+        position = proposed
+      } else if let screen = displays.first(where: { $0.contains(position) }) {
+        position = CGPoint(
+          x: min(screen.maxX - 0.5, max(screen.minX, proposed.x)),
+          y: min(screen.maxY - 0.5, max(screen.minY, proposed.y)))
+      }
+    }
+    return position
+  }
+
   private func consume(type: CGEventType, event: CGEvent) -> Bool {
-    guard !isPaused, let primary = NSScreen.screens.first else { return false }
-    let screenPoint = CGPoint(x: event.location.x, y: primary.frame.maxY - event.location.y)
+    guard !isPaused else { return false }
+    let point = selectionPoint(event)
+    if handoffTimeout != nil {
+      // Keep tracking virtual motion until the live frame arrives. A new click
+      // immediately hands off the OS cursor at the current position.
+      if type == .mouseMoved { return true }
+      event.location = point
+      finishCapture()
+      return false
+    }
+    guard let primary = NSScreen.screens.first else { return false }
+    let screenPoint = CGPoint(x: point.x, y: primary.frame.maxY - point.y)
     let overToolbar = excludedFrame()?.contains(screenPoint) == true
 
     switch type {
     case .mouseMoved:
       if overToolbar && activePanel == nil {
-        for p in panels() { p.selection.hideVirtualCursor() }
-        setSystemCursorHidden(false)
+        let wasFrozen = systemCursorFrozen
+        releaseSystemCursor(warp: true)
         NSCursor.arrow.set()
-        return false
+        return wasFrozen
       }
       let all = panels()
       guard let panel = all.first(where: { $0.frame.contains(screenPoint) }) ?? all.first else {
         return false
       }
+      setSystemCursorFrozen(true)
       setSystemCursorHidden(true)
       for p in all where p !== panel { p.selection.hideVirtualCursor() }
       dispatch(.mouseMoved, at: screenPoint, to: panel, from: event)
@@ -185,18 +252,24 @@ private func enableBackgroundCursor() {
     case .leftMouseDown:
       if overToolbar {
         activePanel = nil
+        if systemCursorFrozen {
+          releaseSystemCursor(warp: true)
+          event.location = point
+        }
         return false
       }
       let all = panels()
       guard let panel = all.first(where: { $0.frame.contains(screenPoint) }) ?? all.first else {
         return false
       }
+      setSystemCursorFrozen(true)
       setSystemCursorHidden(true)
       activePanel = panel
       dispatch(.leftMouseDown, at: screenPoint, to: panel, from: event)
       return true
     case .leftMouseDragged:
       guard let panel = activePanel else { return false }
+      setSystemCursorFrozen(true)
       setSystemCursorHidden(true)
       dispatch(.leftMouseDragged, at: screenPoint, to: panel, from: event)
       return true
@@ -229,7 +302,11 @@ private func enableBackgroundCursor() {
         context: nil, eventNumber: Int(event.getIntegerValueField(.mouseEventNumber)),
         clickCount: clicks, pressure: (kind == .leftMouseDown || kind == .leftMouseDragged) ? 1 : 0)
     else { return }
-    panel.sendEvent(nsEvent)
+    if kind == .mouseMoved {
+      panel.selection.trackMove(nsEvent)
+    } else {
+      panel.sendEvent(nsEvent)
+    }
   }
 }
 
@@ -254,21 +331,10 @@ private final class Surface {
   private var bar: Toolbar?
   private var barWindow: FloatingPanel?
   private var windowTracking: Task<Void, Never>?
-  private var preparing: Task<Void, Never>?
-  private var stills: StillCapture.Selection?
-  private var frozenWindows: FrozenWindows?
   private var lastPointer: CGPoint?
   private var hoveredWindow: WindowHit?
   private var measuringWindow: Task<Void, Never>?
   private var contours: [CGWindowID: (size: CGSize, contour: WindowContour)] = [:]
-  private var usingFrozenWindows = false
-  private var pendingWindowMode = false
-  private var stillOptions: StillCapture.Options {
-    .init(hdr: hdr, pointer: prefs.bool(forKey: "pointer"), shadow: prefs.bool(forKey: "shadow"))
-  }
-  private var immediateStill: Bool {
-    !isVideo && (selectionShortcut != nil || prefs.integer(forKey: "delay") == 0)
-  }
   private var monitor: Any?
   private let pointerTap = PointerTap()
   private var optionsMenuOpen = false
@@ -347,10 +413,7 @@ private final class Surface {
       guard NSApp.modalWindow == nil, let key = Self.pickerKeys[id] else {
         return
       }
-      if preparing != nil {
-        if key.code == kVK_Escape { hide() }
-        if key.code == kVK_Space { pendingWindowMode = true }
-      } else if !surfaces.isEmpty {
+      if !surfaces.isEmpty {
         handlePickerKey(key.code, shift: key.modifiers == shiftKey)
       }
     case let id where Self.toolbarKeys[id] != nil:
@@ -420,7 +483,6 @@ private final class Surface {
     guard recorder == nil, waiting == nil, !busy, !stopping, NSApp.modalWindow == nil else {
       return
     }
-    if preparing != nil { hide() }
     if shortcut.mode % 3 == 2 {
       show(shortcut: shortcut)
       return
@@ -443,14 +505,10 @@ private final class Surface {
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
   {
     guard NSApp.modalWindow == nil else { return false }
-    if recorder == nil && waiting == nil && !busy && preparing == nil && surfaces.isEmpty { show() }
+    if recorder == nil && waiting == nil && !busy && surfaces.isEmpty { show() }
     return true
   }
   func applicationDidChangeScreenParameters(_ notification: Notification) {
-    if preparing != nil {
-      hide()
-      return
-    }
     guard !surfaces.isEmpty else { return }
     let screens = NSScreen.screens
     if screens.count != surfaces.count || zip(screens, surfaces).contains(where: {
@@ -459,7 +517,7 @@ private final class Surface {
     }) { hide() }
   }
   @objc private func dismissSelection(_ notification: Notification) {
-    if preparing != nil || !surfaces.isEmpty { hide() }
+    if !surfaces.isEmpty { hide() }
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     if recorder != nil {
@@ -503,8 +561,6 @@ private final class Surface {
       cancelTimer()
     } else if recorder != nil {
       stop()
-    } else if preparing != nil {
-      hide()
     } else if !NSApp.isHidden && surfaces.contains(where: {
       $0.panel.isVisible && $0.panel.isOnActiveSpace
     }) {
@@ -596,7 +652,7 @@ private final class Surface {
   }
 
   func show(shortcut: Shortcut? = nil) {
-    if preparing != nil || !surfaces.isEmpty { hide() }
+    if !surfaces.isEmpty { hide() }
     guard canCapture() else { return }
     if NSApp.isHidden { NSApp.unhideWithoutActivation() }
     guard
@@ -605,45 +661,6 @@ private final class Surface {
     else { return }
     selectionShortcut = shortcut
     thumbnail.close()
-    // The toolbar can switch from recording to a still without reopening.
-    // Direct recording shortcuts never need to acquire any still frames.
-    if let shortcut, shortcut.mode >= 3 {
-      present(on: screen, shortcut: shortcut)
-      return
-    }
-    let displays = NSScreen.screens.map(\.displayID)
-    let hit = WindowHit.pick(at: NSEvent.mouseLocation)
-    let windows = FrozenWindows.capture(underPointer: hit)
-    let options = stillOptions
-    let excludeOwnWindows = NSApp.windows.contains(where: { $0.isVisible })
-    // Escape and Space work even during a cold ScreenCaptureKit startup.
-    for (id, key) in Self.pickerKeys where key.code == kVK_Escape || key.code == kVK_Space {
-      hotkeys.bind(id, key.code, key.modifiers)
-    }
-    preparing = Task { [weak self] in
-      do {
-        let frames = try await StillCapture.prepare(
-          displays: displays, windowID: hit?.id, options: options, allowFormatChange: shortcut == nil,
-          excludeOwnWindows: excludeOwnWindows)
-        try Task.checkCancellation()
-        guard let self else { return }
-        self.preparing = nil
-        self.stills = frames
-        self.frozenWindows = windows
-        self.present(on: screen, shortcut: shortcut)
-        if self.pendingWindowMode {
-          self.pendingWindowMode = false
-          self.handlePickerKey(kVK_Space, shift: false)
-        }
-      } catch {
-        guard !Task.isCancelled else { return }
-        self?.hide()
-        self?.alert(error)
-      }
-    }
-  }
-
-  private func present(on screen: NSScreen, shortcut: Shortcut?) {
     lastPointer = NSEvent.mouseLocation
     enableBackgroundCursor()
     pointerTap.panels = { [weak self] in self?.surfaces.map(\.panel) ?? [] }
@@ -693,7 +710,6 @@ private final class Surface {
       }
       surfaces.append(layer)
       if s == screen { current = layer }
-      updateBackdrop(layer)
       layer.panel.orderFrontRegardless()
       view.glass?.attach(to: s)
     }
@@ -727,33 +743,23 @@ private final class Surface {
     panel.orderFrontRegardless()
   }
 
-  private func updateBackdrop(_ layer: Surface) {
-    let image = immediateStill ? stills?.displays[layer.screen.displayID]?.image(hdr: hdr) : nil
-    layer.panel.display(image)
-  }
-
   func refresh() {
     bar?.update(kind, hdr)
     for layer in surfaces {
-      updateBackdrop(layer)
       layer.view.kind = kind
     }
     guard kind % 3 == 1 else {
       stopWindowTracking()
       return
     }
-    if usingFrozenWindows != immediateStill {
-      stopWindowTracking()
-      usingFrozenWindows = immediateStill
-    }
     updateHover()
-    // Only live targets can change under a stationary pointer. Use the
-    // last delivered event even when the virtual and system cursors differ.
-    if !immediateStill && windowTracking == nil {
+    // Follow moving windows even when the pointer is stationary. Reuse the
+    // last event location so polling never fights the virtual cursor.
+    if windowTracking == nil {
       windowTracking = Task { [weak self] in
         while !Task.isCancelled {
           do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-          guard let self, !self.immediateStill else { return }
+          guard let self else { return }
           self.updateHover()
         }
       }
@@ -763,7 +769,6 @@ private final class Surface {
   private func stopWindowTracking() {
     windowTracking?.cancel()
     windowTracking = nil
-    usingFrozenWindows = false
     hoveredWindow = nil
     measuringWindow?.cancel()
     measuringWindow = nil
@@ -780,12 +785,7 @@ private final class Surface {
 
   private func hover(at location: CGPoint, on layer: Surface) {
     guard !optionsMenuOpen, !surfaces.contains(where: { $0.view.trackingWindowClick }) else { return }
-    let match: WindowHit?
-    if immediateStill {
-      match = frozenWindows?.pick(at: location, keeping: hoveredWindow)
-    } else {
-      match = WindowHit.pick(at: location, below: layer.panel)
-    }
+    let match = WindowHit.pick(at: location, below: layer.panel, keeping: hoveredWindow)
     current = layer
     guard match != hoveredWindow else { return }
     hoveredWindow = match
@@ -800,11 +800,8 @@ private final class Surface {
       return
     }
     showWindow(match, contour: nil)
-    let original = stills?.window
-    let preview = immediateStill && original?.id == match.id && original?.exposure.options.shadow == false
-      ? original?.exposure.standard : nil
     measuringWindow = Task { [weak self] in
-      guard let contour = try? await WindowContour.measure(id: match.id, preview: preview),
+      guard let contour = try? await WindowContour.measure(id: match.id),
         !Task.isCancelled, let self, self.hoveredWindow == match else { return }
       self.contours[match.id] = (match.frame.size, contour)
       self.showWindow(match, contour: contour)
@@ -817,17 +814,12 @@ private final class Surface {
     }
   }
 
-  func hide() {
-    preparing?.cancel()
-    preparing = nil
-    pendingWindowMode = false
-    stills = nil
-    frozenWindows = nil
+  func hide(afterExposure: Bool = false) {
     contours.removeAll()
     lastPointer = nil
     if let monitor { NSEvent.removeMonitor(monitor) }
     monitor = nil
-    pointerTap.stop()
+    pointerTap.stop(afterExposure: afterExposure)
     optionsMenuOpen = false
     releaseSelectionKeys()
     selectionShortcut = nil
@@ -837,7 +829,6 @@ private final class Surface {
     bar = nil
     surfaces.forEach {
       $0.view.glass?.stop()
-      $0.panel.display(nil)
       $0.panel.orderOut(nil)
     }
     surfaces.removeAll()
@@ -908,12 +899,10 @@ private final class Surface {
       ?? (flags.contains(.control) || prefs.string(forKey: "imageAction") == "copy")
     let shadow = prefs.bool(forKey: "shadow") != flags.contains(.option)
     let delay = shortcut == nil ? prefs.integer(forKey: "delay") : 0
-    let options = StillCapture.Options(hdr: hdr, pointer: stillOptions.pointer, shadow: shadow)
+    let options = StillCapture.Options(hdr: hdr, pointer: prefs.bool(forKey: "pointer"), shadow: shadow)
     let format = self.format
-    let exposure = !video && delay == 0
-      ? stills?.exposure(displayID: screen.displayID, windowID: windowID, options: options) : nil
     let hadSelection = !surfaces.isEmpty
-    if hadSelection { hide() }
+    if hadSelection { hide(afterExposure: !video && delay == 0) }
     waiting = Task { [self] in
       if delay > 0 {
         showStatus(countdown: true)
@@ -950,11 +939,8 @@ private final class Surface {
           showStatus(countdown: false)
         } else {
           let source: StillCapture.Exposure
-          if let exposure {
-            source = exposure
-          } else {
-            // Direct shortcuts, countdowns and other isolated windows need
-            // a fresh exposure. Never substitute desktop pixels for a window.
+          do {
+            defer { pointerTap.finishCapture() }
             let capture = try await StillCapture.available()
             if let windowID {
               source = try await capture.expose(windowID: windowID, options: options)
