@@ -8,16 +8,22 @@ import QuartzCore
   private static let peak: Float = 7
   private let shade = CAShapeLayer()
   private let outerGlow = CALayer()
+  private let outerGlowFill = CALayer()
+  private let outerMask = CAShapeLayer()
   private let exterior = CAShapeLayer()
-  private let windowStroke = CAShapeLayer()
-  private let windowGlow = CAGradientLayer()
+  private let windowStroke = CALayer()
+  private let strokeMask = CAShapeLayer()
+  private let windowGlow = CALayer()
   private let glowMask = CAShapeLayer()
   private let glassMask = CAShapeLayer()
   private let rim = CALayer()
   private let shimmer = CALayer()
   let glass = SelectionLens()
   private var lastKey = -1
+  private var lastWindowExtended: Bool?
   private static var textures: [Int: CGImage] = [:]
+  private static var windowStrokeTextures: [Bool: CGImage] = [:]
+  private static var windowGlowTextures: [Bool: CGImage] = [:]
 
   nonisolated static let maxBevelWidth: CGFloat = 20
   nonisolated static func bevelWidth(_ rect: CGRect) -> CGFloat {
@@ -42,39 +48,43 @@ import QuartzCore
     shimmer.opacity = 0
     // Trace the native silhouette, including asymmetric corners, in the
     // same coordinate system as the shading and the window hit bounds.
-    for line in [windowStroke, glowMask] {
+    for line in [strokeMask, glowMask, outerMask] {
       line.fillColor = nil
       line.strokeColor = NSColor.white.cgColor
       line.lineJoin = .round
+      line.lineCap = .round
       line.contentsScale = 2
     }
-    windowStroke.lineWidth = 1.5
-    windowStroke.preferredDynamicRange = .high
-    windowStroke.shadowColor = NSColor.white.cgColor
-    windowStroke.shadowOpacity = 0.75
-    windowStroke.shadowOffset = .zero
-    windowStroke.shadowRadius = 2
-    glowMask.lineWidth = 2
+    strokeMask.lineWidth = 1.6
+    strokeMask.shadowColor = NSColor.white.cgColor
+    strokeMask.shadowOpacity = 0.8
+    strokeMask.shadowOffset = .zero
+    strokeMask.shadowRadius = 2.2
+    glowMask.lineWidth = 2.2
     glowMask.shadowColor = NSColor.white.cgColor
     glowMask.shadowOpacity = 1
-    glowMask.shadowRadius = 5
+    glowMask.shadowRadius = 5.5
     glowMask.shadowOffset = .zero
-    windowGlow.colors = [
-      NSColor(srgbRed: 0.82, green: 0.93, blue: 1, alpha: 1).cgColor,
-      NSColor(srgbRed: 1, green: 0.92, blue: 0.80, alpha: 1).cgColor,
-      NSColor(srgbRed: 0.92, green: 0.86, blue: 1, alpha: 1).cgColor,
-    ]
-    windowGlow.startPoint = CGPoint(x: 0, y: 1)
-    windowGlow.endPoint = CGPoint(x: 1, y: 0)
+    outerMask.lineWidth = 3.5
+    outerMask.shadowColor = NSColor.white.cgColor
+    outerMask.shadowOpacity = 0.85
+    outerMask.shadowRadius = 9
+    outerMask.shadowOffset = .zero
+    for layer in [outerGlow, outerGlowFill, windowGlow, windowStroke] {
+      layer.contentsScale = 2
+      layer.contentsGravity = .resize
+      layer.preferredDynamicRange = .high
+      layer.minificationFilter = .linear
+      layer.magnificationFilter = .linear
+    }
+    windowStroke.mask = strokeMask
     windowGlow.mask = glowMask
     // Spread the extra light outside the contour without washing out the glass.
     exterior.fillRule = .evenOdd
     exterior.contentsScale = 2
     outerGlow.mask = exterior
-    outerGlow.shadowColor = NSColor.white.cgColor
-    outerGlow.shadowOpacity = 0.82
-    outerGlow.shadowRadius = 9
-    outerGlow.shadowOffset = .zero
+    outerGlowFill.mask = outerMask
+    outerGlow.addSublayer(outerGlowFill)
     host.addSublayer(outerGlow)
     host.addSublayer(windowGlow)
     host.addSublayer(windowStroke)
@@ -106,16 +116,42 @@ import QuartzCore
     windowGlow.isHidden = windowPath == nil
     if let windowPath {
       path.addPath(windowPath)
-      outerGlow.frame = bounds
-      exterior.frame = bounds
-      exterior.path = path
-      outerGlow.shadowPath = windowPath.copy(
-        strokingWithWidth: 9, lineCap: .round, lineJoin: .round, miterLimit: 1)
-      windowStroke.frame = bounds
-      windowStroke.path = windowPath
-      windowGlow.frame = bounds
-      glowMask.frame = bounds
-      glowMask.path = windowPath
+      if lastWindowExtended != extended {
+        if Self.windowStrokeTextures[extended] == nil {
+          Self.windowStrokeTextures[extended] = Self.windowStrokeTexture(extended: extended)
+        }
+        if Self.windowGlowTextures[extended] == nil {
+          Self.windowGlowTextures[extended] = Self.windowGlowTexture(extended: extended)
+        }
+        let strokeHeadroom: CGFloat = extended ? CGFloat(Self.peak) : 1
+        let glowHeadroom: CGFloat = extended ? 2.45 : 1
+        windowStroke.contentsHeadroom = strokeHeadroom
+        windowStroke.contents = Self.windowStrokeTextures[extended]
+        windowGlow.contentsHeadroom = glowHeadroom
+        windowGlow.contents = Self.windowGlowTextures[extended]
+        outerGlowFill.contentsHeadroom = glowHeadroom
+        outerGlowFill.contents = Self.windowGlowTextures[extended]
+        lastWindowExtended = extended
+      }
+      let padded = rect.insetBy(dx: -Self.padding, dy: -Self.padding)
+      let localBounds = CGRect(origin: .zero, size: padded.size)
+      var paddedTransform = CGAffineTransform(translationX: -padded.minX, y: -padded.minY)
+      let localWindowPath = windowPath.copy(using: &paddedTransform) ?? windowPath
+      let exteriorPath = CGMutablePath()
+      exteriorPath.addRect(localBounds)
+      exteriorPath.addPath(localWindowPath)
+      outerGlow.frame = padded
+      outerGlowFill.frame = localBounds
+      exterior.frame = localBounds
+      exterior.path = exteriorPath
+      outerMask.frame = localBounds
+      outerMask.path = localWindowPath
+      windowStroke.frame = padded
+      strokeMask.frame = localBounds
+      strokeMask.path = localWindowPath
+      windowGlow.frame = padded
+      glowMask.frame = localBounds
+      glowMask.path = localWindowPath
       var local = CGAffineTransform(translationX: -rect.minX, y: -rect.minY)
       glassMask.frame = CGRect(origin: .zero, size: rect.size)
       glassMask.path = windowPath.copy(using: &local)
@@ -220,6 +256,56 @@ import QuartzCore
       let image = CGImage(
         width: count, height: count, bitsPerComponent: 16, bitsPerPixel: 64,
         bytesPerRow: count * 8, space: space, bitmapInfo: info, provider: provider,
+        decode: nil, shouldInterpolate: true, intent: .relativeColorimetric)
+    else { return nil }
+    return CGImageCreateCopyWithContentHeadroom(peak, image) ?? image
+  }
+
+  private static func windowStrokeTexture(extended: Bool) -> CGImage? {
+    let side = 8
+    let peak = extended ? Self.peak : 1
+    var data = Data(count: side * side * 8)
+    data.withUnsafeMutableBytes { bytes in
+      let pixels = bytes.bindMemory(to: SIMD4<Float16>.self)
+      let value = SIMD4<Float16>(Float16(peak), Float16(peak), Float16(peak), 1)
+      for i in 0..<(side * side) { pixels[i] = value }
+    }
+    return makeLinearImage(width: side, height: side, data: data, peak: peak)
+  }
+
+  private static func windowGlowTexture(extended: Bool) -> CGImage? {
+    let side = 32
+    let gain: Float = extended ? 2.45 : 1
+    let topLeft = SIMD3<Float>(0.77, 0.91, 1)
+    let topRight = SIMD3<Float>(1, 0.85, 0.86)
+    let bottomLeft = SIMD3<Float>(1, 0.91, 0.73)
+    let bottomRight = SIMD3<Float>(0.92, 0.83, 1)
+    var data = Data(count: side * side * 8)
+    data.withUnsafeMutableBytes { bytes in
+      let pixels = bytes.bindMemory(to: SIMD4<Float16>.self)
+      let denom = Float(side - 1)
+      for row in 0..<side {
+        let v = Float(row) / denom
+        let left = topLeft + (bottomLeft - topLeft) * v
+        let right = topRight + (bottomRight - topRight) * v
+        for col in 0..<side {
+          let u = Float(col) / denom
+          let rgb = (left + (right - left) * u) * gain
+          pixels[row * side + col] = SIMD4(Float16(rgb.x), Float16(rgb.y), Float16(rgb.z), 1)
+        }
+      }
+    }
+    return makeLinearImage(width: side, height: side, data: data, peak: gain)
+  }
+
+  private static func makeLinearImage(width: Int, height: Int, data: Data, peak: Float) -> CGImage? {
+    let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+      .union(.floatComponents).union(.byteOrder16Little)
+    guard let space = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),
+      let provider = CGDataProvider(data: data as CFData),
+      let image = CGImage(
+        width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64,
+        bytesPerRow: width * 8, space: space, bitmapInfo: info, provider: provider,
         decode: nil, shouldInterpolate: true, intent: .relativeColorimetric)
     else { return nil }
     return CGImageCreateCopyWithContentHeadroom(peak, image) ?? image

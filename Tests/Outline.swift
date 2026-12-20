@@ -241,18 +241,46 @@ import ScreenCaptureKit
     precondition(isDimmed(CGPoint(x: 11, y: 41)), "Bottom corner must follow source alpha")
     precondition(!isDimmed(CGPoint(x: 11, y: 289)), "Top corner must remain square")
     precondition(isDimmed(CGPoint(x: 18, y: 48)), "Native outline is deeper than a 20 pt arc")
-    let stroke = view.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }.last!
+    let windowStroke = view.layer!.sublayers!.last(where: { $0.mask is CAShapeLayer && $0 !== view.glass?.layer })!
+    let strokeMask = windowStroke.mask as! CAShapeLayer
     let shade = view.layer!.sublayers!.compactMap { $0 as? CAShapeLayer }.first!
     view.hovered = CGRect(x: 240, y: 80, width: 300, height: 140)
     func checkAlignment() {
       let box = view.glass!.layer.frame
       precondition(box == view.hovered, "Highlight must snap to the actual window")
-      precondition(stroke.path?.boundingBoxOfPath == box && !stroke.isHidden)
+      let maskBox = strokeMask.path!.boundingBoxOfPath.offsetBy(
+        dx: windowStroke.frame.minX, dy: windowStroke.frame.minY)
+      precondition(maskBox == box && !windowStroke.isHidden)
       precondition(!shade.path!.contains(CGPoint(x: box.midX, y: box.midY), using: .evenOdd))
       precondition(shade.path!.contains(CGPoint(x: box.minX - 1, y: box.midY), using: .evenOdd))
     }
     try await Task.sleep(for: .milliseconds(55))
     checkAlignment()
+    if (window.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1) >= 7 {
+      let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+      if let scWindow = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) {
+        let cfg = SCScreenshotConfiguration()
+        cfg.displayIntent = .canonical
+        cfg.dynamicRange = .bothSDRAndHDR
+        cfg.ignoreShadows = true
+        let out = try await SCScreenshotManager.captureScreenshot(
+          contentFilter: SCContentFilter(desktopIndependentWindow: scWindow), configuration: cfg)
+        let hdrImg = out.hdrImage!
+        var wdata = [Float](repeating: 0, count: hdrImg.width * hdrImg.height * 4)
+        wdata.withUnsafeMutableBytes { bytes in
+          let ctx = CGContext(
+            data: bytes.baseAddress, width: hdrImg.width, height: hdrImg.height, bitsPerComponent: 32,
+            bytesPerRow: hdrImg.width * 16,
+            space: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
+          ctx.draw(hdrImg, in: .init(x: 0, y: 0, width: hdrImg.width, height: hdrImg.height))
+        }
+        let wpeak = wdata.max()!
+        print("Window selector HDR headroom", hdrImg.contentHeadroom, "peak", wpeak)
+        precondition(wpeak > 6.5, "Window selector outline must render in HDR")
+      }
+    }
     for i in 0..<12 {
       view.hovered = CGRect(x: i % 2 == 0 ? 100 : 240, y: 50, width: 200, height: 180)
       try await Task.sleep(for: .milliseconds(5))

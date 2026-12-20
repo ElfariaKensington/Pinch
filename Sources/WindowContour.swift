@@ -14,17 +14,26 @@ struct WindowContour {
   }
 
   static func measure(id: CGWindowID) async throws -> WindowContour? {
-    // Avoid sampling every window the pointer crosses in a fast sweep.
-    try await Task.sleep(for: .milliseconds(35))
     let list = try await ScreenCaptureKit.SCShareableContent.excludingDesktopWindows(
       true, onScreenWindowsOnly: true)
     try Task.checkCancellation()
     guard let window = list.windows.first(where: { $0.windowID == id }) else { return nil }
+    return try await measure(window: window)
+  }
+
+  static func measure(window: SCWindow) async throws -> WindowContour? {
+    try Task.checkCancellation()
     let config = SCScreenshotConfiguration()
     config.includeChildWindows = false
     config.ignoreShadows = true
     config.showsCursor = false
     config.dynamicRange = .sdr
+    let longest = max(window.frame.width, window.frame.height)
+    if longest > 1 {
+      let scale = min(1, 1024 / longest)
+      config.width = max(2, Int((window.frame.width * scale).rounded()))
+      config.height = max(2, Int((window.frame.height * scale).rounded()))
+    }
     let output = try await SCScreenshotManager.captureScreenshot(
       contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
     try Task.checkCancellation()

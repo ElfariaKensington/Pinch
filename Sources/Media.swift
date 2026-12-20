@@ -42,6 +42,14 @@ enum StillFormat: Int, CaseIterable {
         return result
       }
     }
+    if hdr, self == .png, image.contentHeadroom > 1,
+      let space = CGColorSpace(name: CGColorSpace.itur_2100_PQ),
+      let result = CIContext().pngRepresentation(
+        of: CIImage(cgImage: image), format: .RGBA16,
+        colorSpace: space, options: [:])
+    {
+      return result
+    }
     let data = NSMutableData()
     let type: UTType = [.heic, .png, .jpeg][rawValue]
     guard let dest = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)
@@ -55,5 +63,43 @@ enum StillFormat: Int, CaseIterable {
       throw Problem("Image encoding failed. Try a different format.")
     }
     return data as Data
+  }
+
+  static func pasteboardPayloads(image: CGImage, hdr: Bool, sdrBase: CGImage? = nil) -> (
+    heic: Data, png: Data?
+  )? {
+    guard hdr, image.contentHeadroom > 1,
+      let heic = try? StillFormat.heic.encode(image, hdr: true, sdrBase: sdrBase)
+    else { return nil }
+    let png = try? StillFormat.png.encode(image, hdr: true)
+    return (heic, png)
+  }
+
+  @MainActor static func pasteboardItem(heic: Data, png: Data?, fallback: CGImage) -> NSPasteboardItem {
+    let item = NSPasteboardItem()
+    item.setData(heic, forType: NSPasteboard.PasteboardType(UTType.heic.identifier))
+    if let png {
+      item.setData(png, forType: .png)
+    } else if let tiff = NSImage(cgImage: fallback, size: .zero).tiffRepresentation {
+      item.setData(tiff, forType: .tiff)
+    }
+    return item
+  }
+
+  @MainActor static func pasteboardItem(url: URL, fallback: NSImage) -> NSPasteboardItem? {
+    guard url.pathExtension.lowercased() == "heic", let heic = try? Data(contentsOf: url)
+    else { return nil }
+    let item = NSPasteboardItem()
+    item.setData(heic, forType: NSPasteboard.PasteboardType(UTType.heic.identifier))
+    if let source = CGImageSourceCreateWithData(heic as CFData, nil),
+      let hdrCG = CGImageSourceCreateImageAtIndex(
+        source, 0, [kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR] as CFDictionary),
+      let png = try? StillFormat.png.encode(hdrCG, hdr: hdrCG.contentHeadroom > 1)
+    {
+      item.setData(png, forType: .png)
+    } else if let tiff = fallback.tiffRepresentation {
+      item.setData(tiff, forType: .tiff)
+    }
+    return item
   }
 }

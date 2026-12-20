@@ -334,6 +334,8 @@ private final class Surface {
   private var lastPointer: CGPoint?
   private var hoveredWindow: WindowHit?
   private var measuringWindow: Task<Void, Never>?
+  private var prewarmingContours: Task<Void, Never>?
+  private var shareableWindows: [CGWindowID: SCWindow] = [:]
   private var contours: [CGWindowID: (size: CGSize, contour: WindowContour)] = [:]
   private var monitor: Any?
   private let pointerTap = PointerTap()
@@ -753,6 +755,7 @@ private final class Surface {
       return
     }
     updateHover()
+    prewarmContours()
     // Follow moving windows even when the pointer is stationary. Reuse the
     // last event location so polling never fights the virtual cursor.
     if windowTracking == nil {
@@ -769,10 +772,49 @@ private final class Surface {
   private func stopWindowTracking() {
     windowTracking?.cancel()
     windowTracking = nil
+    prewarmingContours?.cancel()
+    prewarmingContours = nil
+    shareableWindows.removeAll()
     hoveredWindow = nil
     measuringWindow?.cancel()
     measuringWindow = nil
     for surface in surfaces { surface.view.setWindow(nil, contour: nil) }
+  }
+
+  private func prewarmContours() {
+    guard prewarmingContours == nil else { return }
+    let pid = getpid()
+    let maxLevel = NSWindow.Level.mainMenu.rawValue
+    prewarmingContours = Task { [weak self] in
+      guard let list = try? await ScreenCaptureKit.SCShareableContent.excludingDesktopWindows(
+        true, onScreenWindowsOnly: true), !Task.isCancelled, let self
+      else { return }
+      let eligible = list.windows.filter {
+        $0.owningApplication?.processID != pid
+          && $0.windowLayer >= 0 && $0.windowLayer < maxLevel
+          && $0.frame.width > 10 && $0.frame.height > 10
+      }
+      for win in eligible { self.shareableWindows[win.windowID] = win }
+      let toMeasure = eligible.filter { win in
+        self.contours[win.windowID]?.size != win.frame.size
+      }
+      await withTaskGroup(of: (CGWindowID, CGSize, WindowContour?).self) { group in
+        for win in toMeasure.prefix(12) {
+          group.addTask {
+            let contour = try? await WindowContour.measure(window: win)
+            return (win.windowID, win.frame.size, contour)
+          }
+        }
+        for await (id, size, contour) in group {
+          guard !Task.isCancelled else { break }
+          guard let contour else { continue }
+          self.contours[id] = (size, contour)
+          if let hovered = self.hoveredWindow, hovered.id == id, hovered.frame.size == size {
+            self.showWindow(hovered, contour: contour)
+          }
+        }
+      }
+    }
   }
 
   private func updateHover() {
@@ -799,23 +841,33 @@ private final class Surface {
       showWindow(match, contour: cached.contour)
       return
     }
-    showWindow(match, contour: nil)
+    showWindow(match, contour: nil, pending: true)
+    let known = shareableWindows[match.id]
     measuringWindow = Task { [weak self] in
-      guard let contour = try? await WindowContour.measure(id: match.id),
-        !Task.isCancelled, let self, self.hoveredWindow == match else { return }
-      self.contours[match.id] = (match.frame.size, contour)
+      let contour: WindowContour?
+      if let known {
+        contour = try? await WindowContour.measure(window: known)
+      } else {
+        contour = try? await WindowContour.measure(id: match.id)
+      }
+      guard !Task.isCancelled, let self, self.hoveredWindow == match else { return }
+      if let contour {
+        if self.contours.count > 64 { self.contours.removeAll() }
+        self.contours[match.id] = (match.frame.size, contour)
+      }
       self.showWindow(match, contour: contour)
     }
   }
 
-  private func showWindow(_ hit: WindowHit, contour: WindowContour?) {
+  private func showWindow(_ hit: WindowHit, contour: WindowContour?, pending: Bool = false) {
     for surface in surfaces {
-      surface.view.setWindow(surface.panel.convertFromScreen(hit.frame), contour: contour)
+      surface.view.setWindow(
+        surface.panel.convertFromScreen(hit.frame), contour: contour, pending: pending)
     }
   }
 
   func hide(afterExposure: Bool = false) {
-    contours.removeAll()
+    WindowHit.invalidateCache()
     lastPointer = nil
     if let monitor { NSEvent.removeMonitor(monitor) }
     monitor = nil
@@ -950,16 +1002,27 @@ private final class Surface {
           }
           let image = try StillCapture.crop(
             source.image(hdr: options.hdr), region: region, displaySize: screen.frame.size)
+          let base = options.hdr && source.extended != nil
+            ? try StillCapture.crop(source.standard, region: region, displaySize: screen.frame.size)
+            : nil
           if copy {
+            let payloads = await Task.detached(priority: .userInitiated) {
+              StillFormat.pasteboardPayloads(image: image, hdr: options.hdr, sdrBase: base)
+            }.value
             screenshotPasteboard.clearContents()
-            guard screenshotPasteboard.writeObjects([NSImage(cgImage: image, size: .zero)]) else {
+            let wrote: Bool
+            if let payloads {
+              let item = StillFormat.pasteboardItem(
+                heic: payloads.heic, png: payloads.png, fallback: base ?? image)
+              wrote = screenshotPasteboard.writeObjects([item])
+            } else {
+              wrote = screenshotPasteboard.writeObjects([NSImage(cgImage: image, size: .zero)])
+            }
+            guard wrote else {
               throw Problem("Could not copy the screenshot to the clipboard.")
             }
           } else {
             let url = destination(ext: format.ext)
-            let base = options.hdr && source.extended != nil
-              ? try StillCapture.crop(source.standard, region: region, displaySize: screen.frame.size)
-              : nil
             try await Task.detached(priority: .userInitiated) {
               try format.encode(image, hdr: options.hdr, sdrBase: base)
                 .write(to: url, options: .withoutOverwriting)

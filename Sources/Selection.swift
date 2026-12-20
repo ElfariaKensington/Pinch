@@ -40,15 +40,18 @@ final class SelectionView: NSView {
 
   private var windowContour: WindowContour?
   private var windowRect: CGRect?
+  private var pendingContour = false
   var hovered: CGRect? {
     get { windowRect }
     set { setWindow(newValue, contour: nil) }
   }
 
-  func setWindow(_ rect: CGRect?, contour: WindowContour?) {
-    guard rect != windowRect || contour?.path !== windowContour?.path else { return }
+  func setWindow(_ rect: CGRect?, contour: WindowContour?, pending: Bool = false) {
+    guard rect != windowRect || contour?.path !== windowContour?.path || pending != pendingContour
+    else { return }
     windowRect = rect
     windowContour = contour
+    pendingContour = pending
     if isWindow {
       glass?.discardPreviousWindow()
       refreshOutline()
@@ -136,9 +139,9 @@ final class SelectionView: NSView {
   }
 
   private func refreshOutline(duration: CFTimeInterval = 0) {
-    let rect = highlight
+    let rect = isWindow && pendingContour ? .zero : highlight
     let display = window?.screen ?? NSScreen.main
-    let windowPath: CGPath? = isWindow && !rect.isEmpty ? hovered.map {
+    let windowPath: CGPath? = isWindow && !pendingContour && !rect.isEmpty ? hovered.map {
       windowContour?.placed(in: $0) ?? CGPath(rect: $0, transform: nil)
     } : nil
     outline?.update(

@@ -196,6 +196,7 @@ final class LensRenderer: @unchecked Sendable {
   private var generation = 0
   private var submission = 0
   private var busy = false
+  private var hideUntilRendered = false
   private var renderMisses = 0
   private var needsPaint = true
   private var retries = 0
@@ -248,7 +249,19 @@ final class LensRenderer: @unchecked Sendable {
       start()
     }
     if motion == nil && desktop == nil {
+      hideUntilRendered = false
       show(rect)
+    } else if motion == nil && hideUntilRendered {
+      hideUntilRendered = false
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      needsPaint = false
+      visible = rect
+      paint(rect)
+      layer.frame = rect
+      layer.isHidden = true
+      CATransaction.commit()
+      requestFrame()
     } else {
       requestFrame()
     }
@@ -442,6 +455,7 @@ final class LensRenderer: @unchecked Sendable {
   func discardPreviousWindow() {
     submission += 1
     busy = false
+    hideUntilRendered = true
   }
 
   private func clearFrame() {

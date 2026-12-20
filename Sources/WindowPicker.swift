@@ -23,6 +23,9 @@ struct WindowHit: Equatable {
   @MainActor static func pick(
     at point: CGPoint, below panel: NSWindow? = nil, keeping previous: WindowHit? = nil
   ) -> WindowHit? {
+    if let previous, isUnobstructed(previous, at: point) {
+      return previous
+    }
     let next = hit(at: point, below: panel)
     guard let previous, next?.id != previous.id else { return next }
     // Only hold a shared edge if the previous window is still under a
@@ -42,8 +45,57 @@ struct WindowHit: Equatable {
     return next
   }
 
+  private struct Snapshot {
+    let time: CFTimeInterval
+    let ordered: [WindowHit]
+    let byID: [CGWindowID: WindowHit]
+  }
+
+  @MainActor private static var cachedSnapshot = Snapshot(time: 0, ordered: [], byID: [:])
+  private static let cacheTTL: CFTimeInterval = 0.15
+
+  @MainActor static func invalidateCache() {
+    cachedSnapshot = Snapshot(time: 0, ordered: [], byID: [:])
+  }
+
+  @MainActor private static func snapshot(force: Bool = false) -> Snapshot {
+    let now = CACurrentMediaTime()
+    if !force && now - cachedSnapshot.time < cacheTTL && !cachedSnapshot.ordered.isEmpty {
+      return cachedSnapshot
+    }
+    guard let top = NSScreen.screens.first?.frame.maxY,
+      let rows = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    else { return Snapshot(time: now, ordered: [], byID: [:]) }
+    var ordered: [WindowHit] = []
+    var byID: [CGWindowID: WindowHit] = [:]
+    ordered.reserveCapacity(rows.count)
+    byID.reserveCapacity(rows.count)
+    for row in rows {
+      if let hit = read(row, top: top) {
+        ordered.append(hit)
+        byID[hit.id] = hit
+      }
+    }
+    let result = Snapshot(time: now, ordered: ordered, byID: byID)
+    cachedSnapshot = result
+    return result
+  }
+
+  @MainActor private static func isUnobstructed(_ previous: WindowHit, at point: CGPoint) -> Bool {
+    guard previous.frame.contains(point) else { return false }
+    let snap = snapshot()
+    guard snap.byID[previous.id] == previous else { return false }
+    for entry in snap.ordered {
+      if entry.id == previous.id { return true }
+      if entry.frame.contains(point) { return false }
+    }
+    return false
+  }
+
   @MainActor private static func hit(at point: CGPoint, below panel: NSWindow?) -> WindowHit? {
-    guard let top = NSScreen.screens.first?.frame.maxY else { return nil }
+    var snap = snapshot()
+    var refreshed = false
     var below = panel?.windowNumber ?? 0
     var visited = Set<Int>()
     while below >= 0 {
@@ -51,11 +103,15 @@ struct WindowHit: Equatable {
       guard number > 0, visited.insert(number).inserted, let id = CGWindowID(exactly: number)
       else { return nil }
       below = number
-      let rows =
-        CGWindowListCopyWindowInfo(
-          [.optionIncludingWindow, .excludeDesktopElements], id) as? [[String: Any]]
-      if let row = rows?.first, let hit = read(row, top: top), hit.frame.contains(point) {
+      if let hit = snap.byID[id], hit.frame.contains(point) {
         return hit
+      }
+      if !refreshed {
+        snap = snapshot(force: true)
+        refreshed = true
+        if let hit = snap.byID[id], hit.frame.contains(point) {
+          return hit
+        }
       }
     }
     return nil

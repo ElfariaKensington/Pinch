@@ -5,6 +5,8 @@ import AppKit
 final class PreviewCard: NSView, NSDraggingSource {
   let url: URL
   let image: NSImage
+  private let hdrImage: CGImage?
+  private let previewLayer = CALayer()
   var edit: () -> Void = {}
   var dismiss: () -> Void = {}
   var pause: (Bool) -> Void = { _ in }
@@ -51,10 +53,23 @@ final class PreviewCard: NSView, NSDraggingSource {
   private var dragging = false
   private var trackingMenu = false
   private var movie: Bool { url.pathExtension == "mp4" }
-  init(size: CGSize, url: URL, image: NSImage) {
+  init(size: CGSize, url: URL, image: NSImage, hdrImage: CGImage? = nil) {
     self.url = url
     self.image = image
+    self.hdrImage = hdrImage
     super.init(frame: NSRect(origin: .zero, size: size))
+    if let hdrImage, hdrImage.contentHeadroom > 1 {
+      wantsLayer = true
+      layer?.preferredDynamicRange = .high
+      previewLayer.frame = bounds.insetBy(dx: 4, dy: 4)
+      previewLayer.contentsGravity = .resize
+      previewLayer.preferredDynamicRange = .high
+      previewLayer.contentsHeadroom = CGFloat(hdrImage.contentHeadroom)
+      previewLayer.contents = hdrImage
+      previewLayer.borderWidth = 0.5
+      previewLayer.borderColor = NSColor.white.withAlphaComponent(0.65).cgColor
+      layer?.addSublayer(previewLayer)
+    }
     setAccessibilityElement(true)
     setAccessibilityRole(.button)
     setAccessibilityLabel("Markup")
@@ -164,7 +179,11 @@ final class PreviewCard: NSView, NSDraggingSource {
       menu.add("Save to Clipboard") {
         let board = NSPasteboard.general
         board.clearContents()
-        board.writeObjects([self.image])
+        if let item = StillFormat.pasteboardItem(url: self.url, fallback: self.image) {
+          board.writeObjects([item])
+        } else {
+          board.writeObjects([self.image])
+        }
         self.dismiss()
       }
     }
@@ -210,6 +229,7 @@ final class PreviewCard: NSView, NSDraggingSource {
   override func draw(_ dirtyRect: NSRect) {
     (movie ? NSColor.black : NSColor.white).setFill()
     NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill()
+    if hdrImage != nil, (hdrImage?.contentHeadroom ?? 1) > 1 { return }
     let inner = bounds.insetBy(dx: 4, dy: 4)
     NSGraphicsContext.current?.imageInterpolation = .high
     image.draw(in: inner)
@@ -271,6 +291,7 @@ final class PreviewCard: NSView, NSDraggingSource {
     let token = generation
     let movie = url.pathExtension == "mp4"
     var image = preview
+    var hdrImage: CGImage?
     if image == nil && movie {
       let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
       generator.maximumSize = CGSize(width: 640, height: 640)
@@ -279,6 +300,10 @@ final class PreviewCard: NSView, NSDraggingSource {
       }
     } else if image == nil {
       image = NSImage(contentsOf: url)
+      if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+        hdrImage = CGImageSourceCreateImageAtIndex(
+          source, 0, [kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR] as CFDictionary)
+      }
     }
     guard let image, generation == token, image.size.width > 0, image.size.height > 0 else {
       return
@@ -294,7 +319,7 @@ final class PreviewCard: NSView, NSDraggingSource {
       x: frame.maxX - size.width - 25, y: frame.minY + 25,
       width: size.width, height: size.height)
     let current = FloatingPanel(rect, shadow: true)
-    let view = PreviewCard(size: size, url: url, image: image)
+    let view = PreviewCard(size: size, url: url, image: image, hdrImage: hdrImage)
     view.pause = { [weak self, weak current] flag in
       if self?.panel === current { self?.pause(flag) }
     }
