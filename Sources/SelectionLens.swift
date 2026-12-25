@@ -51,6 +51,7 @@ final class LensRenderer: @unchecked Sendable {
   private let pipeline: MTLComputePipelineState
   private let queue: MTLCommandQueue
   private let pool: CVPixelBufferPool
+  private let srgbPropertyList: CFPropertyList?
 
   init?(size: CGSize, scale: CGFloat) throws {
     guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue()
@@ -72,6 +73,7 @@ final class LensRenderer: @unchecked Sendable {
       let result
     else { return nil }
     pool = result
+    srgbPropertyList = CGColorSpace(name: CGColorSpace.sRGB)?.copyPropertyList()
   }
 
   private func texture(_ pixels: CVPixelBuffer, usage: MTLTextureUsage) -> MTLTexture? {
@@ -107,7 +109,7 @@ final class LensRenderer: @unchecked Sendable {
       return
     }
     let frame = Frame(pixels: buffer)
-    if let profile = CGColorSpace(name: CGColorSpace.sRGB)?.copyPropertyList() {
+    if let profile = srgbPropertyList {
       IOSurfaceSetValue(frame.surface, kIOSurfaceColorSpace, profile)
     }
     var region = SIMD4<Float>(Float(box.minX), Float(box.minY), Float(box.width), Float(box.height))
@@ -189,6 +191,7 @@ final class LensRenderer: @unchecked Sendable {
   private let edges = (0..<4).map { _ in CALayer() }
   private var screen: NSScreen?
   private var stream: SCStream?
+  private let sampleQueue = DispatchQueue(label: "local.pinch.lens", qos: .userInteractive)
   private var connection: Task<Void, Never>?
   private var renderer: LensRenderer?
   private var desktop: LensRenderer.Frame?
@@ -226,11 +229,11 @@ final class LensRenderer: @unchecked Sendable {
   }
 
   func place(
-    in bounds: CGRect, rect: CGRect, duration: CFTimeInterval,
+    in bounds: CGRect, rect: CGRect, duration: CFTimeInterval, keepStream: Bool = false,
     paint: @escaping (CGRect) -> Void
   ) {
     guard !rect.isEmpty else {
-      stop()
+      if keepStream { suspend() } else { stop() }
       paint(rect)
       return
     }
@@ -270,6 +273,9 @@ final class LensRenderer: @unchecked Sendable {
   private func requestFrame() {
     if link == nil, let display = screen ?? NSScreen.main {
       let clock = display.displayLink(target: self, selector: #selector(tick(_:)))
+      let maxFPS = Float(max(60, display.maximumFramesPerSecond))
+      clock.preferredFrameRateRange = CAFrameRateRange(
+        minimum: min(60, maxFPS), maximum: maxFPS, preferred: maxFPS)
       clock.add(to: .main, forMode: .common)
       link = clock
     }
@@ -396,7 +402,7 @@ final class LensRenderer: @unchecked Sendable {
         try Task.checkCancellation()
         guard let self, let renderer else { throw Failure.unavailable }
         let feed = SCStream(filter: filter, configuration: config, delegate: self)
-        try feed.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
+        try feed.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
         self.renderer = renderer
         self.stream = feed
         try await feed.startCapture()
@@ -421,17 +427,19 @@ final class LensRenderer: @unchecked Sendable {
       let status = tags.first?[.status] as? Int,
       let state = SCFrameStatus(rawValue: status), state != .idle
     else { return }
-    MainActor.assumeIsolated {
-      guard self.stream === stream else { return }
-      if state == .complete, let pixels = sample.imageBuffer {
-        retries = 0
-        desktop = LensRenderer.Frame(pixels: pixels)
-        requestFrame()
+    let streamID = ObjectIdentifier(stream)
+    let frame = state == .complete ? sample.imageBuffer.map(LensRenderer.Frame.init(pixels:)) : nil
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let current = self.stream, ObjectIdentifier(current) == streamID else { return }
+      if state == .complete, let frame {
+        self.retries = 0
+        self.desktop = frame
+        if !self.target.isEmpty { self.requestFrame() }
       } else if state == .stopped {
-        retry()
+        self.retry()
       } else if state == .blank || state == .suspended {
-        clearFrame()
-        show(target)
+        self.clearFrame()
+        self.show(self.target)
       }
     }
   }
@@ -477,6 +485,19 @@ final class LensRenderer: @unchecked Sendable {
     stream = nil
     renderer = nil
     clearFrame()
+  }
+
+  func suspend() {
+    motion = nil
+    submission += 1
+    busy = false
+    hideUntilRendered = false
+    link?.isPaused = true
+    paint = nil
+    target = .zero
+    visible = .zero
+    needsPaint = true
+    show(.zero)
   }
 
   func stop() {

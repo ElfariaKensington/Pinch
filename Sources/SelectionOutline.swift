@@ -5,25 +5,28 @@ import QuartzCore
 @MainActor final class SelectionOutline {
   static let padding: CGFloat = 32
   // Linear luminance relative to display white, before display-specific tone mapping.
-  private static let peak: Float = 7
+  nonisolated private static let peak: Float = 7
   private let shade = CAShapeLayer()
   private let outerGlow = CALayer()
-  private let outerGlowFill = CALayer()
-  private let outerMask = CAShapeLayer()
-  private let exterior = CAShapeLayer()
   private let windowStroke = CALayer()
   private let strokeMask = CAShapeLayer()
-  private let windowGlow = CALayer()
-  private let glowMask = CAShapeLayer()
   private let glassMask = CAShapeLayer()
   private let rim = CALayer()
   private let shimmer = CALayer()
   let glass = SelectionLens()
   private var lastKey = -1
   private var lastWindowExtended: Bool?
+  private struct GlowKey: Hashable {
+    let shapeID: ObjectIdentifier?
+    let width: Int
+    let height: Int
+    let extended: Bool
+  }
+  private var lastGlowKey: GlowKey?
+  private var glowCache: [GlowKey: CGImage] = [:]
+  private var glowTask: Task<Void, Never>?
   private static var textures: [Int: CGImage] = [:]
   private static var windowStrokeTextures: [Bool: CGImage] = [:]
-  private static var windowGlowTextures: [Bool: CGImage] = [:]
 
   nonisolated static let maxBevelWidth: CGFloat = 20
   nonisolated static func bevelWidth(_ rect: CGRect) -> CGFloat {
@@ -46,31 +49,17 @@ import QuartzCore
       host.addSublayer(layer)
     }
     shimmer.opacity = 0
-    // Trace the native silhouette, including asymmetric corners, in the
-    // same coordinate system as the shading and the window hit bounds.
-    for line in [strokeMask, glowMask, outerMask] {
-      line.fillColor = nil
-      line.strokeColor = NSColor.white.cgColor
-      line.lineJoin = .round
-      line.lineCap = .round
-      line.contentsScale = 2
-    }
+    // Keep the crisp white HDR core as a vector CAShapeLayer mask (zero blur).
+    // The soft inner/outer Gaussian glows are pre-rendered once per contour
+    // size into a single low-frequency HDR image so switching windows never
+    // triggers dynamic shadowRadius offscreen blurs or nested mask buffers.
+    strokeMask.fillColor = nil
+    strokeMask.strokeColor = NSColor.white.cgColor
     strokeMask.lineWidth = 1.6
-    strokeMask.shadowColor = NSColor.white.cgColor
-    strokeMask.shadowOpacity = 0.8
-    strokeMask.shadowOffset = .zero
-    strokeMask.shadowRadius = 2.2
-    glowMask.lineWidth = 2.2
-    glowMask.shadowColor = NSColor.white.cgColor
-    glowMask.shadowOpacity = 1
-    glowMask.shadowRadius = 5.5
-    glowMask.shadowOffset = .zero
-    outerMask.lineWidth = 3.5
-    outerMask.shadowColor = NSColor.white.cgColor
-    outerMask.shadowOpacity = 0.85
-    outerMask.shadowRadius = 9
-    outerMask.shadowOffset = .zero
-    for layer in [outerGlow, outerGlowFill, windowGlow, windowStroke] {
+    strokeMask.lineJoin = .round
+    strokeMask.lineCap = .round
+    strokeMask.contentsScale = 2
+    for layer in [outerGlow, windowStroke] {
       layer.contentsScale = 2
       layer.contentsGravity = .resize
       layer.preferredDynamicRange = .high
@@ -78,33 +67,26 @@ import QuartzCore
       layer.magnificationFilter = .linear
     }
     windowStroke.mask = strokeMask
-    windowGlow.mask = glowMask
-    // Spread the extra light outside the contour without washing out the glass.
-    exterior.fillRule = .evenOdd
-    exterior.contentsScale = 2
-    outerGlow.mask = exterior
-    outerGlowFill.mask = outerMask
-    outerGlow.addSublayer(outerGlowFill)
     host.addSublayer(outerGlow)
-    host.addSublayer(windowGlow)
     host.addSublayer(windowStroke)
   }
 
   func update(
-    _ rect: CGRect, in bounds: CGRect, windowPath: CGPath?, dim: Bool,
-    extended: Bool, duration: CFTimeInterval
+    _ rect: CGRect, in bounds: CGRect, windowPath: CGPath?, windowShapeID: ObjectIdentifier? = nil,
+    dim: Bool, extended: Bool, duration: CFTimeInterval, keepLensStream: Bool = false
   ) {
     let reduce = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     let time = reduce || windowPath != nil || rim.isHidden || rim.contents == nil ? 0 : duration
-    glass.place(in: bounds, rect: rect, duration: time) {
+    glass.place(in: bounds, rect: rect, duration: time, keepStream: keepLensStream) {
       [weak self] visible in
-      self?.paint(visible, in: bounds, windowPath: windowPath,
+      self?.paint(visible, in: bounds, windowPath: windowPath, windowShapeID: windowShapeID,
         dim: dim, extended: extended, reduce: reduce)
     }
   }
 
   private func paint(
-    _ rect: CGRect, in bounds: CGRect, windowPath: CGPath?, dim: Bool, extended: Bool, reduce: Bool
+    _ rect: CGRect, in bounds: CGRect, windowPath: CGPath?, windowShapeID: ObjectIdentifier?,
+    dim: Bool, extended: Bool, reduce: Bool
   ) {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
@@ -113,45 +95,60 @@ import QuartzCore
     path.addRect(bounds)
     outerGlow.isHidden = windowPath == nil
     windowStroke.isHidden = windowPath == nil
-    windowGlow.isHidden = windowPath == nil
     if let windowPath {
       path.addPath(windowPath)
       if lastWindowExtended != extended {
         if Self.windowStrokeTextures[extended] == nil {
           Self.windowStrokeTextures[extended] = Self.windowStrokeTexture(extended: extended)
         }
-        if Self.windowGlowTextures[extended] == nil {
-          Self.windowGlowTextures[extended] = Self.windowGlowTexture(extended: extended)
-        }
         let strokeHeadroom: CGFloat = extended ? CGFloat(Self.peak) : 1
-        let glowHeadroom: CGFloat = extended ? 2.45 : 1
         windowStroke.contentsHeadroom = strokeHeadroom
         windowStroke.contents = Self.windowStrokeTextures[extended]
-        windowGlow.contentsHeadroom = glowHeadroom
-        windowGlow.contents = Self.windowGlowTextures[extended]
-        outerGlowFill.contentsHeadroom = glowHeadroom
-        outerGlowFill.contents = Self.windowGlowTextures[extended]
         lastWindowExtended = extended
       }
       let padded = rect.insetBy(dx: -Self.padding, dy: -Self.padding)
       let localBounds = CGRect(origin: .zero, size: padded.size)
       var paddedTransform = CGAffineTransform(translationX: -padded.minX, y: -padded.minY)
       let localWindowPath = windowPath.copy(using: &paddedTransform) ?? windowPath
-      let exteriorPath = CGMutablePath()
-      exteriorPath.addRect(localBounds)
-      exteriorPath.addPath(localWindowPath)
       outerGlow.frame = padded
-      outerGlowFill.frame = localBounds
-      exterior.frame = localBounds
-      exterior.path = exteriorPath
-      outerMask.frame = localBounds
-      outerMask.path = localWindowPath
+      let glowKey = GlowKey(
+        shapeID: windowShapeID,
+        width: Int(padded.width.rounded()),
+        height: Int(padded.height.rounded()),
+        extended: extended)
+      if glowKey != lastGlowKey {
+        lastGlowKey = glowKey
+        glowTask?.cancel()
+        glowTask = nil
+        if let cached = glowCache[glowKey] {
+          outerGlow.contentsHeadroom = extended ? CGFloat(Self.peak) : 1
+          outerGlow.contents = cached
+        } else {
+          outerGlow.contents = nil
+          let pathCopy = localWindowPath.copy() ?? localWindowPath
+          let targetSize = padded.size
+          let peakHeadroom: CGFloat = extended ? CGFloat(Self.peak) : 1
+          glowTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let image = Self.windowGlowComposite(
+              localWindowPath: pathCopy, size: targetSize, extended: extended)
+            guard !Task.isCancelled, let image else { return }
+            await MainActor.run { [weak self] in
+              guard let self else { return }
+              if self.glowCache.count >= 24 { self.glowCache.removeAll() }
+              self.glowCache[glowKey] = image
+              guard self.lastGlowKey == glowKey, !self.outerGlow.isHidden else { return }
+              CATransaction.begin()
+              CATransaction.setDisableActions(true)
+              self.outerGlow.contentsHeadroom = peakHeadroom
+              self.outerGlow.contents = image
+              CATransaction.commit()
+            }
+          }
+        }
+      }
       windowStroke.frame = padded
       strokeMask.frame = localBounds
       strokeMask.path = localWindowPath
-      windowGlow.frame = padded
-      glowMask.frame = localBounds
-      glowMask.path = localWindowPath
       var local = CGAffineTransform(translationX: -rect.minX, y: -rect.minY)
       glassMask.frame = CGRect(origin: .zero, size: rect.size)
       glassMask.path = windowPath.copy(using: &local)
@@ -273,32 +270,97 @@ import QuartzCore
     return makeLinearImage(width: side, height: side, data: data, peak: peak)
   }
 
-  private static func windowGlowTexture(extended: Bool) -> CGImage? {
-    let side = 32
-    let gain: Float = extended ? 2.45 : 1
+  // Pre-render the exact Gaussian-blurred white halo + inner/outer tinted glow
+  // at 0.5x scale into one HDR Float16 image so zero shadowRadius masks run live.
+  nonisolated private static func windowGlowComposite(
+    localWindowPath: CGPath, size: CGSize, extended: Bool
+  ) -> CGImage? {
+    let scale: CGFloat = 0.5
+    let w = max(2, Int((size.width * scale).rounded(.up)))
+    let h = max(2, Int((size.height * scale).rounded(.up)))
+    let localBounds = CGRect(origin: .zero, size: size)
+    let alphaSpace = CGColorSpaceCreateDeviceGray()
+    guard let outerCtx = CGContext(
+      data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+      space: alphaSpace, bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue),
+      let innerCtx = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+        space: alphaSpace, bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue),
+      let whiteCtx = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+        space: alphaSpace, bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue),
+      let outerBytes = outerCtx.data?.assumingMemoryBound(to: UInt8.self),
+      let innerBytes = innerCtx.data?.assumingMemoryBound(to: UInt8.self),
+      let whiteBytes = whiteCtx.data?.assumingMemoryBound(to: UInt8.self)
+    else { return nil }
+
+    func drawBlur(
+      _ ctx: CGContext, lineWidth: CGFloat, blur: CGFloat, opacity: CGFloat, clipExterior: Bool
+    ) {
+      ctx.saveGState()
+      ctx.scaleBy(x: scale, y: scale)
+      if clipExterior {
+        let exterior = CGMutablePath()
+        exterior.addRect(localBounds)
+        exterior.addPath(localWindowPath)
+        ctx.addPath(exterior)
+        ctx.clip(using: .evenOdd)
+      }
+      ctx.setShadow(
+        offset: .zero, blur: blur * 2 * scale,
+        color: CGColor(gray: 1, alpha: opacity))
+      ctx.setStrokeColor(CGColor(gray: 1, alpha: 1))
+      ctx.setLineWidth(lineWidth)
+      ctx.setLineJoin(.round)
+      ctx.setLineCap(.round)
+      ctx.addPath(localWindowPath)
+      ctx.strokePath()
+      ctx.restoreGState()
+    }
+
+    drawBlur(outerCtx, lineWidth: 3.5, blur: 9.0, opacity: 0.85, clipExterior: true)
+    drawBlur(innerCtx, lineWidth: 2.2, blur: 5.5, opacity: 1.0, clipExterior: false)
+    drawBlur(whiteCtx, lineWidth: 1.6, blur: 2.2, opacity: 0.8, clipExterior: false)
+
+    let glowGain: Float = extended ? 2.45 : 1
+    let strokePeak: Float = extended ? Self.peak : 1
     let topLeft = SIMD3<Float>(0.77, 0.91, 1)
     let topRight = SIMD3<Float>(1, 0.85, 0.86)
     let bottomLeft = SIMD3<Float>(1, 0.91, 0.73)
     let bottomRight = SIMD3<Float>(0.92, 0.83, 1)
-    var data = Data(count: side * side * 8)
+    var data = Data(count: w * h * 8)
+    let denomX = Float(max(1, w - 1))
+    let denomY = Float(max(1, h - 1))
     data.withUnsafeMutableBytes { bytes in
       let pixels = bytes.bindMemory(to: SIMD4<Float16>.self)
-      let denom = Float(side - 1)
-      for row in 0..<side {
-        let v = Float(row) / denom
+      for row in 0..<h {
+        let v = Float(row) / denomY
         let left = topLeft + (bottomLeft - topLeft) * v
         let right = topRight + (bottomRight - topRight) * v
-        for col in 0..<side {
-          let u = Float(col) / denom
-          let rgb = (left + (right - left) * u) * gain
-          pixels[row * side + col] = SIMD4(Float16(rgb.x), Float16(rgb.y), Float16(rgb.z), 1)
+        let rowOffset = row * w
+        for col in 0..<w {
+          let i = rowOffset + col
+          let aO = Float(outerBytes[i]) / 255
+          let aI = Float(innerBytes[i]) / 255
+          // Soften the 0.5x white halo so the 2x vector windowStroke stays crisp.
+          let aW = (Float(whiteBytes[i]) / 255) * 0.55
+          if aO == 0 && aI == 0 && aW == 0 { continue }
+          let u = Float(col) / denomX
+          let tint = (left + (right - left) * u) * glowGain
+          // Source-over composite: outerGlow, then windowGlow, then soft white halo.
+          let tA = aI + aO * (1 - aI)
+          let tRGB = tint * tA
+          let outA = aW + tA * (1 - aW)
+          let outRGB = SIMD3<Float>(repeating: strokePeak * aW) + tRGB * (1 - aW)
+          pixels[i] = SIMD4(
+            Float16(outRGB.x), Float16(outRGB.y), Float16(outRGB.z), Float16(outA))
         }
       }
     }
-    return makeLinearImage(width: side, height: side, data: data, peak: gain)
+    return makeLinearImage(width: w, height: h, data: data, peak: strokePeak)
   }
 
-  private static func makeLinearImage(width: Int, height: Int, data: Data, peak: Float) -> CGImage? {
+  nonisolated private static func makeLinearImage(width: Int, height: Int, data: Data, peak: Float) -> CGImage? {
     let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
       .union(.floatComponents).union(.byteOrder16Little)
     guard let space = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3),

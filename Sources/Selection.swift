@@ -1,5 +1,84 @@
 import AppKit
 
+// Lightweight SDR window dedicated exclusively to the virtual cursor so cursor
+// motion never triggers or waits on full-screen HDR selection compositing.
+final class CursorPanel: NSPanel {
+  override var canBecomeKey: Bool { false }
+  override var canBecomeMain: Bool { false }
+  private let cursorLayer = CALayer()
+  private weak var renderedCursor: NSCursor?
+  private var renderedCursorScale: CGFloat = 0
+  private var renderedCursorHotSpot: CGPoint = .zero
+  private var renderedCursorSize: CGSize = .zero
+  private(set) var currentPoint: CGPoint?
+  var isCursorVisible: Bool { !cursorLayer.isHidden }
+
+  init(frame: CGRect) {
+    super.init(
+      contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered, defer: false)
+    ignoresMouseEvents = true
+    isMovable = false
+    isMovableByWindowBackground = false
+    isOpaque = false
+    backgroundColor = .clear
+    hasShadow = false
+    hidesOnDeactivate = false
+    collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    isReleasedWhenClosed = false
+    isFloatingPanel = true
+    level = .init(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
+    animationBehavior = .none
+    let host = NSView(frame: CGRect(origin: .zero, size: frame.size))
+    host.wantsLayer = true
+    cursorLayer.isHidden = true
+    cursorLayer.zPosition = 1000
+    host.layer?.addSublayer(cursorLayer)
+    contentView = host
+  }
+
+  func hide() {
+    currentPoint = nil
+    guard !cursorLayer.isHidden else { return }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    cursorLayer.isHidden = true
+    CATransaction.commit()
+  }
+
+  func show(_ cursor: NSCursor, at point: CGPoint) {
+    let scale = backingScaleFactor
+    if !cursorLayer.isHidden && cursorLayer.position == point
+      && renderedCursor === cursor && renderedCursorScale == scale
+    {
+      return
+    }
+    currentPoint = point
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    if renderedCursor !== cursor || renderedCursorScale != scale {
+      let image = cursor.image
+      var rect = CGRect(origin: .zero, size: image.size)
+      if let cg = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+        cursorLayer.contents = cg
+        cursorLayer.contentsScale = scale
+        cursorLayer.bounds = CGRect(origin: .zero, size: image.size)
+        renderedCursor = cursor
+        renderedCursorScale = scale
+        renderedCursorHotSpot = cursor.hotSpot
+        renderedCursorSize = image.size
+        cursorLayer.anchorPoint = CGPoint(
+          x: renderedCursorSize.width > 0 ? renderedCursorHotSpot.x / renderedCursorSize.width : 0.5,
+          y: renderedCursorSize.height > 0
+            ? (renderedCursorSize.height - renderedCursorHotSpot.y) / renderedCursorSize.height : 0.5)
+      }
+    }
+    cursorLayer.position = point
+    cursorLayer.isHidden = false
+    CATransaction.commit()
+  }
+}
+
 final class SelectionView: NSView {
   private var outline: SelectionOutline?
   var glass: SelectionLens? { outline?.glass }
@@ -62,6 +141,7 @@ final class SelectionView: NSView {
   var onDetach: (() -> Void)?
   var captureOnRelease = false
   var virtualCursor = false
+  weak var cursorOverlay: CursorPanel?
   var onChoose: (() -> Void)?
   var onChange: ((CGRect) -> Void)?
   var onCommit: ((CGRect) -> Void)?
@@ -146,9 +226,10 @@ final class SelectionView: NSView {
     } : nil
     outline?.update(
       rect, in: bounds, windowPath: windowPath,
+      windowShapeID: windowContour.map { ObjectIdentifier($0.path) },
       dim: isWindow || (isRegion && (!captureOnRelease || !rect.isEmpty)),
       extended: (display?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1,
-      duration: duration)
+      duration: duration, keepLensStream: isWindow && pendingContour)
   }
 
   private let badge = CALayer()
@@ -157,6 +238,7 @@ final class SelectionView: NSView {
   private var renderedCursorScale: CGFloat = 0
   private var renderedCursorHotSpot: CGPoint = .zero
   private var renderedCursorSize: CGSize = .zero
+  private var lastCursorPoint: CGPoint?
   private var label = "" as NSString
   private let attributes: [NSAttributedString.Key: Any] = [
     .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
@@ -209,8 +291,8 @@ final class SelectionView: NSView {
 
   func trackMove(_ event: NSEvent) {
     let point = localPoint(for: event)
-    onHover?(point)
     updateCursor(at: point)
+    onHover?(point)
   }
 
   override func mouseDown(with event: NSEvent) {
@@ -261,6 +343,7 @@ final class SelectionView: NSView {
     }
     pendingChoice = false
     isDragging = true
+    if virtualCursor { updateCursor(at: point) }
     switch gesture.edit {
     case .redraw:
       let start = bounded(gesture.start)
@@ -277,7 +360,6 @@ final class SelectionView: NSView {
     case .resize(let handle):
       setUserSelection(resized(gesture.original, from: handle, dx: dx, dy: dy))
     }
-    if virtualCursor { updateCursor(at: point) }
     updateBadge()
   }
 
@@ -365,17 +447,50 @@ final class SelectionView: NSView {
   }
 
   func hideVirtualCursor() {
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    cursorLayer.isHidden = true
-    CATransaction.commit()
+    lastCursorPoint = nil
+    cursorOverlay?.hide()
+    if !cursorLayer.isHidden {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      cursorLayer.isHidden = true
+      CATransaction.commit()
+    }
   }
 
-  func refreshCursor() {
+  func showVirtualArrow(at screenPoint: CGPoint) {
+    guard virtualCursor, let window else { return }
+    let point = convert(window.convertPoint(fromScreen: screenPoint), from: nil)
+    guard bounds.contains(point) else {
+      hideVirtualCursor()
+      return
+    }
+    lastCursorPoint = point
+    if let overlay = cursorOverlay {
+      if !cursorLayer.isHidden {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        cursorLayer.isHidden = true
+        CATransaction.commit()
+      }
+      overlay.show(.arrow, at: point)
+    } else {
+      updateCursor(at: point)
+    }
+  }
+
+  func refreshCursor(at screenPoint: CGPoint? = nil) {
     window?.invalidateCursorRects(for: self)
     guard let window else { return }
-    if virtualCursor, !cursorLayer.isHidden {
-      updateCursor(at: cursorLayer.position)
+    if virtualCursor {
+      if let screenPoint {
+        updateCursor(at: convert(window.convertPoint(fromScreen: screenPoint), from: nil))
+      } else if let point = cursorOverlay?.currentPoint {
+        updateCursor(at: point)
+      } else if !cursorLayer.isHidden {
+        updateCursor(at: cursorLayer.position)
+      } else {
+        updateCursor(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
+      }
     } else {
       updateCursor(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
     }
@@ -400,12 +515,30 @@ final class SelectionView: NSView {
 
   private func updateCursor(at point: CGPoint) {
     guard bounds.contains(point) else {
+      lastCursorPoint = nil
       if virtualCursor { hideVirtualCursor() }
       return
     }
     let cursor = desiredCursor(at: point)
     if virtualCursor {
+      if let overlay = cursorOverlay {
+        lastCursorPoint = point
+        if !cursorLayer.isHidden {
+          CATransaction.begin()
+          CATransaction.setDisableActions(true)
+          cursorLayer.isHidden = true
+          CATransaction.commit()
+        }
+        overlay.show(cursor, at: point)
+        return
+      }
       let scale = window?.backingScaleFactor ?? 2
+      if !cursorLayer.isHidden && cursorLayer.position == point
+        && renderedCursor === cursor && renderedCursorScale == scale
+      {
+        return
+      }
+      lastCursorPoint = point
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       if renderedCursor !== cursor || renderedCursorScale != scale {

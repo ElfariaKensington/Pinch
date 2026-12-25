@@ -156,6 +156,9 @@ final class Toolbar: NSVisualEffectView {
   private var buttons = [ToolButton]()
   private var primary: ToolButton!
   private var options: ToolButton!
+  private var virtualHovered: ToolButton?
+  private var virtualPressed: ToolButton?
+  private var virtualDragOffset: CGPoint?
   var choose: ((Int) -> Void)?
   var run: (() -> Void)?
   var dismiss: (() -> Void)?
@@ -163,6 +166,65 @@ final class Toolbar: NSVisualEffectView {
   var onMenuOpen: ((Bool) -> Void)?
   override var mouseDownCanMoveWindow: Bool { true }
   override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+
+  private func button(at screenPoint: CGPoint) -> ToolButton? {
+    guard let window else { return nil }
+    let local = convert(window.convertPoint(fromScreen: screenPoint), from: nil)
+    return subviews.compactMap { $0 as? ToolButton }.first { $0.frame.contains(local) }
+  }
+
+  func updateVirtualHover(at screenPoint: CGPoint) {
+    let target = button(at: screenPoint)
+    guard target !== virtualHovered else { return }
+    virtualHovered?.hovering = false
+    target?.hovering = true
+    virtualHovered = target
+  }
+
+  func clearVirtualHover() {
+    guard let prev = virtualHovered else { return }
+    prev.hovering = false
+    virtualHovered = nil
+  }
+
+  func handleVirtualMouseDown(at screenPoint: CGPoint) {
+    updateVirtualHover(at: screenPoint)
+    if let target = button(at: screenPoint) {
+      virtualPressed = target
+      virtualDragOffset = nil
+      target.isHighlighted = true
+      target.needsDisplay = true
+    } else if let window, window.frame.contains(screenPoint) {
+      virtualPressed = nil
+      virtualDragOffset = CGPoint(
+        x: screenPoint.x - window.frame.origin.x,
+        y: screenPoint.y - window.frame.origin.y)
+    }
+  }
+
+  func handleVirtualMouseDragged(at screenPoint: CGPoint) {
+    if let pressed = virtualPressed {
+      let inside = button(at: screenPoint) === pressed
+      if pressed.isHighlighted != inside {
+        pressed.isHighlighted = inside
+        pressed.needsDisplay = true
+      }
+    } else if let offset = virtualDragOffset, let window {
+      window.setFrameOrigin(CGPoint(x: screenPoint.x - offset.x, y: screenPoint.y - offset.y))
+    }
+  }
+
+  func handleVirtualMouseUp(at screenPoint: CGPoint) {
+    if let pressed = virtualPressed {
+      let inside = button(at: screenPoint) === pressed
+      pressed.isHighlighted = false
+      pressed.needsDisplay = true
+      virtualPressed = nil
+      updateVirtualHover(at: screenPoint)
+      if inside { pressed.perform?() }
+    }
+    virtualDragOffset = nil
+  }
   init(kind: Int, hdr: Bool) {
     super.init(frame: CGRect(x: 0, y: 0, width: 590, height: 50))
     blendingMode = .behindWindow

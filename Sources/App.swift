@@ -2,6 +2,7 @@ import AVFoundation
 import AppKit
 import Carbon.HIToolbox
 import ScreenCaptureKit
+import os
 
 extension NSScreen {
   var displayID: CGDirectDisplayID {
@@ -64,59 +65,202 @@ private func enableBackgroundCursor() {
 
 // When System & App Protection Override (Accessibility) is granted, freeze and
 // hide the real OS cursor at its starting position and render a virtual cursor
-// for selection. Swallow pointer events before WindowServer delivers them to
-// underlying apps so hovered controls, tooltips, and NSMenu highlights stay
-// untouched, then warp, unfreeze, and reveal the OS cursor at the virtual
-// cursor's position when ending.
-@MainActor private final class PointerTap {
-  private var tap: CFMachPort?
-  private var source: CFRunLoopSource?
-  private weak var activePanel: SelectionPanel?
-  private var position = CGPoint.zero
-  private var displays: [CGRect] = []
-  private var handoffTimeout: Task<Void, Never>?
-  private var systemCursorHidden = false
-  private var systemCursorFrozen = false
-  var isPaused = false {
+// for selection. Run the event tap on a dedicated high-priority thread so main-
+// thread rendering never stalls input, coalesce motion to the display's 120 Hz
+// CADisplayLink, and warp/unfreeze/reveal the OS cursor on handoff.
+private final class PointerTap: NSObject, @unchecked Sendable {
+  private enum ActiveTarget: Equatable {
+    case none
+    case panel(Int)
+    case toolbar
+  }
+
+  private struct State {
+    var position = CGPoint.zero
+    var displays: [CGRect] = []
+    var primaryMaxY: CGFloat = 0
+    var panelFrames: [CGRect] = []
+    var toolbarFrame: CGRect?
+    var isPaused = false
+    var handoffActive = false
+    var activeTarget: ActiveTarget = .none
+    var systemCursorFrozen = false
+    var systemCursorHidden = false
+    var hasPendingMove = false
+    var hasPendingDrag = false
+    var pendingFlags: CGEventFlags = []
+    var pendingEventNumber: Int64 = 0
+    var lastMotionTime: CFTimeInterval = 0
+    var linkAwake = false
+  }
+
+  private let lock = OSAllocatedUnfairLock(initialState: State())
+  private var tapPort: CFMachPort?
+  private var tapRunLoop: CFRunLoop?
+  private var tapThread: Thread?
+  private var tapRunning = false
+
+  @MainActor private var displayLink: CADisplayLink?
+  @MainActor private var latencyActivity: NSObjectProtocol?
+  @MainActor private weak var lastCursorPanel: SelectionPanel?
+  @MainActor private var mainActiveTarget: ActiveTarget = .none
+  @MainActor private var handoffTimeout: Task<Void, Never>?
+
+  @MainActor var panels: () -> [SelectionPanel] = { [] }
+  @MainActor var excludedFrame: () -> CGRect? = { nil }
+  @MainActor var onToolbarMove: ((CGPoint) -> Void)?
+  @MainActor var onToolbarLeave: (() -> Void)?
+  @MainActor var onToolbarDown: ((CGPoint) -> Void)?
+  @MainActor var onToolbarDrag: ((CGPoint) -> Void)?
+  @MainActor var onToolbarUp: ((CGPoint) -> Void)?
+
+  @MainActor var isPaused = false {
     didSet {
-      if isPaused {
+      let paused = isPaused
+      if paused {
+        lock.withLock { $0.isPaused = true }
+        mainActiveTarget = .none
         releaseSystemCursor(warp: true)
+        hideAllVirtualCursors()
+        pauseDisplayLink()
+      } else {
+        let actual = CGEvent(source: nil)?.location ?? .zero
+        let resume = tapRunning
+        lock.withLock { s in
+          s.isPaused = false
+          s.activeTarget = .none
+          s.hasPendingMove = false
+          s.hasPendingDrag = false
+          if resume {
+            s.position = actual
+            setSystemCursorLocked(&s, frozen: true, hidden: true)
+          }
+        }
+        if resume {
+          showCursorAtCurrentPosition()
+        }
       }
     }
   }
-  var panels: () -> [SelectionPanel] = { [] }
-  var excludedFrame: () -> CGRect? = { nil }
 
-  func setSystemCursorHidden(_ hidden: Bool) {
-    guard hidden != systemCursorHidden else { return }
-    systemCursorHidden = hidden
-    if hidden {
-      CGDisplayHideCursor(CGMainDisplayID())
+  @MainActor func showCursorAtCurrentPosition() {
+    let screenPoint = currentScreenPoint
+    let all = panels()
+    guard let panel = all.first(where: { $0.frame.contains(screenPoint) }) ?? all.first else {
+      return
+    }
+    if lastCursorPanel !== panel {
+      for p in all where p !== panel { p.selection.hideVirtualCursor() }
+      lastCursorPanel = panel
+    }
+    if excludedFrame()?.contains(screenPoint) == true {
+      panel.selection.showVirtualArrow(at: screenPoint)
+      onToolbarMove?(screenPoint)
     } else {
-      CGDisplayShowCursor(CGMainDisplayID())
+      onToolbarLeave?()
+      panel.selection.refreshCursor(at: screenPoint)
     }
   }
 
-  func setSystemCursorFrozen(_ frozen: Bool) {
-    guard frozen != systemCursorFrozen else { return }
-    systemCursorFrozen = frozen
-    CGAssociateMouseAndMouseCursorPosition(frozen ? 0 : 1)
+  @MainActor var currentScreenPoint: CGPoint {
+    lock.withLock { s in
+      CGPoint(x: s.position.x, y: s.primaryMaxY - s.position.y)
+    }
+  }
+
+  @MainActor func syncGeometry() {
+    let frames = panels().map(\.frame)
+    let toolbar = excludedFrame()
+    let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? 0
+    let displays = NSScreen.screens.map { CGDisplayBounds($0.displayID) }
+    lock.withLock { s in
+      s.panelFrames = frames
+      s.toolbarFrame = toolbar
+      s.primaryMaxY = primaryMaxY
+      s.displays = displays
+    }
+  }
+
+  @MainActor func updateToolbarFrame(_ frame: CGRect?) {
+    lock.withLock { $0.toolbarFrame = frame }
+  }
+
+  private func setSystemCursorLocked(_ state: inout State, frozen: Bool, hidden: Bool, warp: Bool = false) {
+    if !frozen && state.systemCursorFrozen {
+      if warp { CGWarpMouseCursorPosition(state.position) }
+      state.systemCursorFrozen = false
+      CGAssociateMouseAndMouseCursorPosition(1)
+    } else if frozen && !state.systemCursorFrozen {
+      state.systemCursorFrozen = true
+      CGAssociateMouseAndMouseCursorPosition(0)
+    }
+    if hidden != state.systemCursorHidden {
+      state.systemCursorHidden = hidden
+      if hidden {
+        CGDisplayHideCursor(CGMainDisplayID())
+      } else {
+        CGDisplayShowCursor(CGMainDisplayID())
+      }
+    }
   }
 
   private func releaseSystemCursor(warp: Bool) {
-    for p in panels() { p.selection.hideVirtualCursor() }
-    if systemCursorFrozen {
-      if warp { CGWarpMouseCursorPosition(position) }
-      setSystemCursorFrozen(false)
+    lock.withLock { s in
+      s.activeTarget = .none
+      s.hasPendingMove = false
+      s.hasPendingDrag = false
+      setSystemCursorLocked(&s, frozen: false, hidden: false, warp: warp)
     }
-    setSystemCursorHidden(false)
   }
 
-  @discardableResult
+  @MainActor private func hideAllVirtualCursors() {
+    lastCursorPanel = nil
+    for p in panels() { p.selection.hideVirtualCursor() }
+  }
+
+  @MainActor private func ensureDisplayLink() {
+    guard displayLink == nil else { return }
+    let screen =
+      NSScreen.screens.max(by: { $0.maximumFramesPerSecond < $1.maximumFramesPerSecond })
+      ?? NSScreen.main
+    guard let screen else { return }
+    let link = screen.displayLink(target: self, selector: #selector(frameTick(_:)))
+    let maxFPS = Float(max(60, screen.maximumFramesPerSecond))
+    link.preferredFrameRateRange = CAFrameRateRange(
+      minimum: min(80, maxFPS), maximum: maxFPS, preferred: maxFPS)
+    link.isPaused = true
+    link.add(to: .main, forMode: .common)
+    displayLink = link
+  }
+
+  @MainActor private func wakeDisplayLink() {
+    ensureDisplayLink()
+    displayLink?.isPaused = false
+  }
+
+  @MainActor private func pauseDisplayLink() {
+    displayLink?.isPaused = true
+    lock.withLock { $0.linkAwake = false }
+  }
+
+  @MainActor @discardableResult
   func start() -> Bool {
     finishCapture()
-    if tap != nil { return true }
+    if tapRunning { return true }
     guard AXIsProcessTrusted() else { return false }
+
+    syncGeometry()
+    let initial = CGEvent(source: nil)?.location ?? .zero
+    lock.withLock { s in
+      s.position = initial
+      s.handoffActive = false
+      s.activeTarget = .none
+      s.hasPendingMove = false
+      s.hasPendingDrag = false
+      s.lastMotionTime = CACurrentMediaTime()
+      s.linkAwake = false
+    }
+
     let types: [CGEventType] = [
       .mouseMoved,
       .leftMouseDown, .leftMouseDragged, .leftMouseUp,
@@ -125,45 +269,88 @@ private func enableBackgroundCursor() {
       .scrollWheel,
     ]
     let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-    guard
-      let port = CGEvent.tapCreate(
-        tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-        eventsOfInterest: mask,
-        callback: { _, type, event, info in
-          guard let info else { return Unmanaged.passUnretained(event) }
-          let me = Unmanaged<PointerTap>.fromOpaque(info).takeUnretainedValue()
-          return MainActor.assumeIsolated {
+    let ready = DispatchSemaphore(value: 0)
+    var started = false
+
+    let thread = Thread { [weak self] in
+      guard let self else {
+        ready.signal()
+        return
+      }
+      let ref = Unmanaged.passUnretained(self).toOpaque()
+      guard
+        let port = CGEvent.tapCreate(
+          tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+          eventsOfInterest: mask,
+          callback: { _, type, event, info in
+            guard let info else { return Unmanaged.passUnretained(event) }
+            let me = Unmanaged<PointerTap>.fromOpaque(info).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-              if let port = me.tap { CGEvent.tapEnable(tap: port, enable: true) }
+              if let port = me.tapPort { CGEvent.tapEnable(tap: port, enable: true) }
               return Unmanaged.passUnretained(event)
             }
-            return me.consume(type: type, event: event) ? nil : Unmanaged.passUnretained(event)
-          }
-        },
-        userInfo: Unmanaged.passUnretained(self).toOpaque())
-    else { return false }
-    let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-    CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
-    CGEvent.tapEnable(tap: port, enable: true)
-    tap = port
-    source = runLoopSource
-    position = CGEvent(source: nil)?.location ?? .zero
-    displays = NSScreen.screens.map { CGDisplayBounds($0.displayID) }
-    setSystemCursorFrozen(true)
-    setSystemCursorHidden(true)
+            return me.consumeOnTapThread(type: type, event: event)
+              ? nil : Unmanaged.passUnretained(event)
+          },
+          userInfo: ref)
+      else {
+        ready.signal()
+        return
+      }
+      let rl = CFRunLoopGetCurrent()
+      let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+      CFRunLoopAddSource(rl, source, .commonModes)
+      CGEvent.tapEnable(tap: port, enable: true)
+      self.tapPort = port
+      self.tapRunLoop = rl
+      started = true
+      ready.signal()
+      CFRunLoopRun()
+      CGEvent.tapEnable(tap: port, enable: false)
+      CFMachPortInvalidate(port)
+      CFRunLoopRemoveSource(rl, source, .commonModes)
+    }
+    thread.name = "local.pinch.pointertap"
+    thread.qualityOfService = .userInteractive
+    thread.start()
+    ready.wait()
+    guard started else { return false }
+
+    tapThread = thread
+    tapRunning = true
+    if latencyActivity == nil {
+      latencyActivity = ProcessInfo.processInfo.beginActivity(
+        options: [.userInitiated, .latencyCritical], reason: "Pinch selection cursor")
+    }
+    ensureDisplayLink()
+    lock.withLock { s in
+      setSystemCursorLocked(&s, frozen: true, hidden: true)
+    }
     return true
   }
 
-  func finishCapture() {
+  @MainActor func finishCapture() {
     if handoffTimeout != nil { stop() }
   }
 
-  func stop(afterExposure: Bool = false) {
-    activePanel = nil
-    for p in panels() { p.selection.hideVirtualCursor() }
+  @MainActor func stop(afterExposure: Bool = false) {
+    mainActiveTarget = .none
+    hideAllVirtualCursors()
+    pauseDisplayLink()
     // Keep the original cursor frozen and hidden at its starting point while
     // ScreenCaptureKit samples the live desktop. Bound the wait if capture stalls.
-    if afterExposure, systemCursorFrozen {
+    let wasFrozen = lock.withLock { s -> Bool in
+      s.activeTarget = .none
+      s.hasPendingMove = false
+      s.hasPendingDrag = false
+      if afterExposure && s.systemCursorFrozen {
+        s.handoffActive = true
+        return true
+      }
+      s.handoffActive = false
+      return false
+    }
+    if afterExposure, wasFrozen {
       handoffTimeout = Task { [weak self] in
         do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
         self?.finishCapture()
@@ -172,134 +359,310 @@ private func enableBackgroundCursor() {
     }
     handoffTimeout?.cancel()
     handoffTimeout = nil
-    if let port = tap {
+    if let rl = tapRunLoop {
+      CFRunLoopStop(rl)
+    }
+    if let port = tapPort {
       CGEvent.tapEnable(tap: port, enable: false)
-      CFMachPortInvalidate(port)
     }
-    if let runLoopSource = source {
-      CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+    tapPort = nil
+    tapRunLoop = nil
+    tapThread = nil
+    tapRunning = false
+    displayLink?.invalidate()
+    displayLink = nil
+    if let token = latencyActivity {
+      ProcessInfo.processInfo.endActivity(token)
+      latencyActivity = nil
     }
-    tap = nil
-    source = nil
     releaseSystemCursor(warp: true)
   }
 
   deinit {
-    if systemCursorFrozen { CGAssociateMouseAndMouseCursorPosition(1) }
-    if systemCursorHidden { CGDisplayShowCursor(CGMainDisplayID()) }
-    if let port = tap { CFMachPortInvalidate(port) }
+    if let rl = tapRunLoop { CFRunLoopStop(rl) }
+    if let port = tapPort { CFMachPortInvalidate(port) }
+    lock.withLock { s in
+      if s.systemCursorFrozen { CGAssociateMouseAndMouseCursorPosition(1) }
+      if s.systemCursorHidden { CGDisplayShowCursor(CGMainDisplayID()) }
+    }
   }
 
-  private func selectionPoint(_ event: CGEvent) -> CGPoint {
+  private func selectionPointLocked(_ state: inout State, event: CGEvent) -> CGPoint {
     let actual = event.location
-    guard systemCursorFrozen else {
-      position = actual
-      return position
+    guard state.systemCursorFrozen else {
+      state.position = actual
+      return state.position
     }
-    guard event.type == .mouseMoved || event.type == .leftMouseDragged else {
-      return position
+    guard
+      event.type == .mouseMoved || event.type == .leftMouseDragged
+        || event.type == .rightMouseDragged || event.type == .otherMouseDragged
+    else {
+      return state.position
     }
     if event.getIntegerValueField(.eventSourceUnixProcessID) != 0 {
-      position = actual
+      state.position = actual
     } else {
       let dx = event.getDoubleValueField(.mouseEventDeltaX)
       let dy = event.getDoubleValueField(.mouseEventDeltaY)
-      guard dx != 0 || dy != 0 else { return position }
-      let proposed = CGPoint(x: position.x + dx, y: position.y + dy)
-      if displays.contains(where: { $0.contains(proposed) }) {
-        position = proposed
-      } else if let screen = displays.first(where: { $0.contains(position) }) {
-        position = CGPoint(
+      guard dx != 0 || dy != 0 else { return state.position }
+      let proposed = CGPoint(x: state.position.x + dx, y: state.position.y + dy)
+      if state.displays.contains(where: { $0.contains(proposed) }) {
+        state.position = proposed
+      } else if let screen = state.displays.first(where: { $0.contains(state.position) }) {
+        state.position = CGPoint(
           x: min(screen.maxX - 0.5, max(screen.minX, proposed.x)),
           y: min(screen.maxY - 0.5, max(screen.minY, proposed.y)))
       }
     }
-    return position
+    return state.position
   }
 
-  private func consume(type: CGEventType, event: CGEvent) -> Bool {
-    guard !isPaused else { return false }
-    let point = selectionPoint(event)
-    if handoffTimeout != nil {
-      // Keep tracking virtual motion until the live frame arrives. A new click
-      // immediately hands off the OS cursor at the current position.
-      if type == .mouseMoved { return true }
-      event.location = point
-      finishCapture()
-      return false
-    }
-    guard let primary = NSScreen.screens.first else { return false }
-    let screenPoint = CGPoint(x: point.x, y: primary.frame.maxY - point.y)
-    let overToolbar = excludedFrame()?.contains(screenPoint) == true
+  private enum TapAction {
+    case none
+    case wakeDisplayLink
+    case finishHandoff
+    case toolbarDown(screenPoint: CGPoint)
+    case toolbarUp(screenPoint: CGPoint, flushDrag: Bool)
+    case mouseDown(screenPoint: CGPoint, panelIndex: Int, flags: CGEventFlags, clicks: Int, eventNumber: Int64)
+    case mouseUp(screenPoint: CGPoint, panelIndex: Int, flags: CGEventFlags, clicks: Int, eventNumber: Int64, flushDrag: Bool)
+  }
 
-    switch type {
-    case .mouseMoved:
-      if overToolbar && activePanel == nil {
-        let wasFrozen = systemCursorFrozen
-        releaseSystemCursor(warp: true)
-        NSCursor.arrow.set()
-        return wasFrozen
+  private func consumeOnTapThread(type: CGEventType, event: CGEvent) -> Bool {
+    let (swallow, action): (Bool, TapAction) = lock.withLock { s in
+      guard !s.isPaused else { return (false, .none) }
+      let point = selectionPointLocked(&s, event: event)
+      if s.handoffActive {
+        // Keep tracking virtual motion until the live frame arrives. A new click
+        // immediately hands off the OS cursor at the current position.
+        if type == .mouseMoved { return (true, .none) }
+        s.handoffActive = false
+        setSystemCursorLocked(&s, frozen: false, hidden: false, warp: true)
+        event.location = point
+        return (false, .finishHandoff)
       }
-      let all = panels()
-      guard let panel = all.first(where: { $0.frame.contains(screenPoint) }) ?? all.first else {
-        return false
-      }
-      setSystemCursorFrozen(true)
-      setSystemCursorHidden(true)
-      for p in all where p !== panel { p.selection.hideVirtualCursor() }
-      dispatch(.mouseMoved, at: screenPoint, to: panel, from: event)
-      return true
-    case .leftMouseDown:
-      if overToolbar {
-        activePanel = nil
-        if systemCursorFrozen {
-          releaseSystemCursor(warp: true)
-          event.location = point
+      guard !s.panelFrames.isEmpty else { return (false, .none) }
+      let screenPoint = CGPoint(x: point.x, y: s.primaryMaxY - point.y)
+      let overToolbar = s.toolbarFrame?.contains(screenPoint) == true
+
+      switch type {
+      case .mouseMoved:
+        // Never warp/unfreeze on toolbar entry or exit: keep the virtual cursor
+        // smoothly gliding at 120 Hz over both the selection surface and toolbar.
+        setSystemCursorLocked(&s, frozen: true, hidden: true)
+        s.hasPendingMove = true
+        s.pendingFlags = event.flags
+        s.pendingEventNumber = event.getIntegerValueField(.mouseEventNumber)
+        s.lastMotionTime = CACurrentMediaTime()
+        let needWake = !s.linkAwake
+        if needWake { s.linkAwake = true }
+        return (true, needWake ? .wakeDisplayLink : .none)
+
+      case .leftMouseDown:
+        setSystemCursorLocked(&s, frozen: true, hidden: true)
+        s.hasPendingMove = false
+        s.hasPendingDrag = false
+        if overToolbar {
+          s.activeTarget = .toolbar
+          return (true, .toolbarDown(screenPoint: screenPoint))
         }
-        return false
+        let panelIndex = s.panelFrames.firstIndex(where: { $0.contains(screenPoint) }) ?? 0
+        s.activeTarget = .panel(panelIndex)
+        let clicks = max(1, Int(event.getIntegerValueField(.mouseEventClickState)))
+        let eventNum = event.getIntegerValueField(.mouseEventNumber)
+        return (true, .mouseDown(
+          screenPoint: screenPoint, panelIndex: panelIndex, flags: event.flags,
+          clicks: clicks, eventNumber: eventNum))
+
+      case .leftMouseDragged:
+        guard s.activeTarget != .none else { return (false, .none) }
+        setSystemCursorLocked(&s, frozen: true, hidden: true)
+        s.hasPendingDrag = true
+        s.pendingFlags = event.flags
+        s.pendingEventNumber = event.getIntegerValueField(.mouseEventNumber)
+        s.lastMotionTime = CACurrentMediaTime()
+        let needWake = !s.linkAwake
+        if needWake { s.linkAwake = true }
+        return (true, needWake ? .wakeDisplayLink : .none)
+
+      case .leftMouseUp:
+        let target = s.activeTarget
+        guard target != .none else { return (false, .none) }
+        s.activeTarget = .none
+        let flushDrag = s.hasPendingDrag
+        s.hasPendingDrag = false
+        switch target {
+        case .toolbar:
+          return (true, .toolbarUp(screenPoint: screenPoint, flushDrag: flushDrag))
+        case .panel(let panelIndex):
+          let clicks = max(1, Int(event.getIntegerValueField(.mouseEventClickState)))
+          let eventNum = event.getIntegerValueField(.mouseEventNumber)
+          return (true, .mouseUp(
+            screenPoint: screenPoint, panelIndex: panelIndex, flags: event.flags,
+            clicks: clicks, eventNumber: eventNum, flushDrag: flushDrag))
+        case .none:
+          return (false, .none)
+        }
+
+      default:
+        return (true, .none)
       }
-      let all = panels()
-      guard let panel = all.first(where: { $0.frame.contains(screenPoint) }) ?? all.first else {
-        return false
+    }
+
+    switch action {
+    case .none:
+      break
+    case .wakeDisplayLink:
+      DispatchQueue.main.async { [weak self] in self?.wakeDisplayLink() }
+    case .finishHandoff:
+      DispatchQueue.main.async { [weak self] in self?.finishCapture() }
+    case .toolbarDown(let screenPoint):
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.mainActiveTarget = .toolbar
+        self.showArrowCursor(at: screenPoint)
+        self.onToolbarDown?(screenPoint)
       }
-      setSystemCursorFrozen(true)
-      setSystemCursorHidden(true)
-      activePanel = panel
-      dispatch(.leftMouseDown, at: screenPoint, to: panel, from: event)
-      return true
-    case .leftMouseDragged:
-      guard let panel = activePanel else { return false }
-      setSystemCursorFrozen(true)
-      setSystemCursorHidden(true)
-      dispatch(.leftMouseDragged, at: screenPoint, to: panel, from: event)
-      return true
-    case .leftMouseUp:
-      guard let panel = activePanel else { return false }
-      activePanel = nil
-      dispatch(.leftMouseUp, at: screenPoint, to: panel, from: event)
-      return true
-    default:
-      return !overToolbar || activePanel != nil
+    case .toolbarUp(let screenPoint, let flushDrag):
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.mainActiveTarget = .none
+        if flushDrag {
+          self.showArrowCursor(at: screenPoint)
+          self.onToolbarDrag?(screenPoint)
+        }
+        self.onToolbarUp?(screenPoint)
+      }
+    case .mouseDown(let screenPoint, let panelIndex, let flags, let clicks, let eventNumber):
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        let all = self.panels()
+        guard panelIndex < all.count else { return }
+        let panel = all[panelIndex]
+        if self.lastCursorPanel !== panel {
+          for p in all where p !== panel { p.selection.hideVirtualCursor() }
+          self.lastCursorPanel = panel
+        }
+        self.onToolbarLeave?()
+        self.mainActiveTarget = .panel(panelIndex)
+        self.dispatch(
+          .leftMouseDown, at: screenPoint, to: panel, flags: flags,
+          clicks: clicks, eventNumber: eventNumber)
+      }
+    case .mouseUp(let screenPoint, let panelIndex, let flags, let clicks, let eventNumber, let flushDrag):
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        let all = self.panels()
+        self.mainActiveTarget = .none
+        guard panelIndex < all.count else { return }
+        let panel = all[panelIndex]
+        if flushDrag {
+          self.dispatch(
+            .leftMouseDragged, at: screenPoint, to: panel, flags: flags,
+            clicks: clicks, eventNumber: eventNumber)
+        }
+        self.dispatch(
+          .leftMouseUp, at: screenPoint, to: panel, flags: flags,
+          clicks: clicks, eventNumber: eventNumber)
+      }
+    }
+    return swallow
+  }
+
+  @MainActor private func showArrowCursor(at screenPoint: CGPoint) {
+    let all = panels()
+    guard let panel = all.first(where: { $0.frame.contains(screenPoint) }) ?? all.first else {
+      return
+    }
+    if lastCursorPanel !== panel {
+      for p in all where p !== panel { p.selection.hideVirtualCursor() }
+      lastCursorPanel = panel
+    }
+    panel.selection.showVirtualArrow(at: screenPoint)
+  }
+
+  @MainActor @objc private func frameTick(_ link: CADisplayLink) {
+    let mainActive = mainActiveTarget
+    let work: (kind: NSEvent.EventType, screenPoint: CGPoint, target: ActiveTarget, flags: CGEventFlags, eventNumber: Int64, idle: Bool)? =
+      lock.withLock { s in
+        guard !s.isPaused, !s.handoffActive else {
+          s.linkAwake = false
+          return nil
+        }
+        let screenPoint = CGPoint(x: s.position.x, y: s.primaryMaxY - s.position.y)
+        if s.hasPendingDrag {
+          // Wait for queued leftMouseDown to execute on MainActor before consuming drag.
+          guard mainActive != .none else {
+            return (.mouseMoved, screenPoint, .none, s.pendingFlags, s.pendingEventNumber, false)
+          }
+          s.hasPendingDrag = false
+          return (.leftMouseDragged, screenPoint, mainActive, s.pendingFlags, s.pendingEventNumber, false)
+        }
+        if s.hasPendingMove {
+          s.hasPendingMove = false
+          return (.mouseMoved, screenPoint, .none, s.pendingFlags, s.pendingEventNumber, false)
+        }
+        if CACurrentMediaTime() - s.lastMotionTime > 0.15 {
+          s.linkAwake = false
+          return (.applicationDefined, .zero, .none, [], 0, true)
+        }
+        return nil
+      }
+
+    guard let work else { return }
+    if work.idle {
+      link.isPaused = true
+      return
+    }
+    let all = panels()
+    guard !all.isEmpty else { return }
+    if work.kind == .leftMouseDragged {
+      switch work.target {
+      case .toolbar:
+        showArrowCursor(at: work.screenPoint)
+        onToolbarDrag?(work.screenPoint)
+      case .panel(let idx) where idx < all.count:
+        dispatch(
+          .leftMouseDragged, at: work.screenPoint, to: all[idx],
+          flags: work.flags, clicks: 1, eventNumber: work.eventNumber)
+      default:
+        break
+      }
+    } else if work.kind == .mouseMoved {
+      // If drag is waiting on leftMouseDown, skip dispatching a move.
+      if mainActive == .none && lock.withLock({ $0.hasPendingDrag }) { return }
+      if excludedFrame()?.contains(work.screenPoint) == true {
+        showArrowCursor(at: work.screenPoint)
+        onToolbarMove?(work.screenPoint)
+        return
+      }
+      onToolbarLeave?()
+      guard let panel = all.first(where: { $0.frame.contains(work.screenPoint) }) ?? all.first
+      else { return }
+      if lastCursorPanel !== panel {
+        for p in all where p !== panel { p.selection.hideVirtualCursor() }
+        lastCursorPanel = panel
+      }
+      dispatch(
+        .mouseMoved, at: work.screenPoint, to: panel,
+        flags: work.flags, clicks: 0, eventNumber: work.eventNumber)
     }
   }
 
-  private func dispatch(
+  @MainActor private func dispatch(
     _ kind: NSEvent.EventType, at screenPoint: CGPoint, to panel: SelectionPanel,
-    from event: CGEvent
+    flags cgFlags: CGEventFlags, clicks: Int, eventNumber: Int64
   ) {
     var flags: NSEvent.ModifierFlags = []
-    if event.flags.contains(.maskShift) { flags.insert(.shift) }
-    if event.flags.contains(.maskControl) { flags.insert(.control) }
-    if event.flags.contains(.maskAlternate) { flags.insert(.option) }
-    if event.flags.contains(.maskCommand) { flags.insert(.command) }
-    let clicks =
-      kind == .mouseMoved ? 0 : max(1, Int(event.getIntegerValueField(.mouseEventClickState)))
+    if cgFlags.contains(.maskShift) { flags.insert(.shift) }
+    if cgFlags.contains(.maskControl) { flags.insert(.control) }
+    if cgFlags.contains(.maskAlternate) { flags.insert(.option) }
+    if cgFlags.contains(.maskCommand) { flags.insert(.command) }
     let local = panel.convertPoint(fromScreen: screenPoint)
     guard
       let nsEvent = NSEvent.mouseEvent(
         with: kind, location: local, modifierFlags: flags,
         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
-        context: nil, eventNumber: Int(event.getIntegerValueField(.mouseEventNumber)),
+        context: nil, eventNumber: Int(eventNumber),
         clickCount: clicks, pressure: (kind == .leftMouseDown || kind == .leftMouseDragged) ? 1 : 0)
     else { return }
     if kind == .mouseMoved {
@@ -313,11 +676,14 @@ private func enableBackgroundCursor() {
 private final class Surface {
   let screen: NSScreen
   let panel: SelectionPanel
+  let cursorPanel: CursorPanel
   let view: SelectionView
   @MainActor init(_ screen: NSScreen, activates: Bool = false) {
     self.screen = screen
     panel = SelectionPanel(frame: screen.frame, activates: activates)
+    cursorPanel = CursorPanel(frame: screen.frame)
     view = panel.selection
+    view.cursorOverlay = cursorPanel
   }
 }
 
@@ -330,6 +696,7 @@ private final class Surface {
   private var current: Surface?
   private var bar: Toolbar?
   private var barWindow: FloatingPanel?
+  private var toolbarObservers: [NSObjectProtocol] = []
   private var windowTracking: Task<Void, Never>?
   private var lastPointer: CGPoint?
   private var hoveredWindow: WindowHit?
@@ -493,7 +860,7 @@ private final class Surface {
     else { return }
     var windowID: CGWindowID?
     if shortcut.mode % 3 == 1 {
-      guard let hit = WindowHit.pick(at: point) else {
+      guard let hit = WindowHit.pick(at: point, allowSyncRefresh: true) else {
         error?.pointee = "Move the pointer over a window and try again."
         NSSound.beep()
         return
@@ -667,14 +1034,23 @@ private final class Surface {
     enableBackgroundCursor()
     pointerTap.panels = { [weak self] in self?.surfaces.map(\.panel) ?? [] }
     pointerTap.excludedFrame = { [weak self] in self?.barWindow?.frame }
+    pointerTap.onToolbarMove = { [weak self] pt in self?.bar?.updateVirtualHover(at: pt) }
+    pointerTap.onToolbarLeave = { [weak self] in self?.bar?.clearVirtualHover() }
+    pointerTap.onToolbarDown = { [weak self] pt in self?.bar?.handleVirtualMouseDown(at: pt) }
+    pointerTap.onToolbarDrag = { [weak self] pt in
+      guard let self else { return }
+      self.bar?.handleVirtualMouseDragged(at: pt)
+      self.pointerTap.updateToolbarFrame(self.barWindow?.frame)
+    }
+    pointerTap.onToolbarUp = { [weak self] pt in self?.bar?.handleVirtualMouseUp(at: pt) }
     pointerTap.isPaused = false
-    let tapActive = pointerTap.start()
+    let expectTap = AXIsProcessTrusted()
     for s in NSScreen.screens {
       let layer = Surface(s, activates: false)
-      layer.panel.ignoresMouseEvents = tapActive
-      if tapActive { layer.panel.backgroundColor = .clear }
+      layer.panel.ignoresMouseEvents = expectTap
+      if expectTap { layer.panel.backgroundColor = .clear }
       let view = layer.view
-      view.virtualCursor = tapActive
+      view.virtualCursor = expectTap
       let saved = NSRectFromString(prefs.string(forKey: "region.\(s.displayID)") ?? "")
       let bounds = view.bounds
       view.captureOnRelease = shortcut != nil
@@ -713,6 +1089,7 @@ private final class Surface {
       surfaces.append(layer)
       if s == screen { current = layer }
       layer.panel.orderFrontRegardless()
+      if expectTap { layer.cursorPanel.orderFrontRegardless() }
       view.glass?.attach(to: s)
     }
     monitorSelectionKeys()
@@ -721,7 +1098,22 @@ private final class Surface {
     }
     bindSelectionKeys()
     refresh()
-    current?.view.refreshCursor()
+    let tapActive = pointerTap.start()
+    if tapActive != expectTap {
+      for layer in surfaces {
+        layer.panel.ignoresMouseEvents = tapActive
+        layer.panel.backgroundColor = tapActive ? .clear : NSColor.black.withAlphaComponent(0.001)
+        layer.view.virtualCursor = tapActive
+        if tapActive { layer.cursorPanel.orderFrontRegardless() }
+        else { layer.cursorPanel.orderOut(nil) }
+      }
+    }
+    pointerTap.syncGeometry()
+    if tapActive {
+      pointerTap.showCursorAtCurrentPosition()
+    } else {
+      current?.view.refreshCursor()
+    }
   }
 
   private func showToolbar(on screen: NSScreen) {
@@ -742,11 +1134,22 @@ private final class Surface {
     panel.contentView = toolbar
     panel.isMovableByWindowBackground = true
     barWindow = panel
+    for obs in toolbarObservers { NotificationCenter.default.removeObserver(obs) }
+    toolbarObservers = [NSWindow.didMoveNotification, NSWindow.didResizeNotification].map { name in
+      NotificationCenter.default.addObserver(forName: name, object: panel, queue: .main) {
+        [weak self, weak panel] _ in
+        MainActor.assumeIsolated {
+          self?.pointerTap.updateToolbarFrame(panel?.frame)
+        }
+      }
+    }
     panel.orderFrontRegardless()
+    pointerTap.updateToolbarFrame(panel.frame)
   }
 
   func refresh() {
     bar?.update(kind, hdr)
+    pointerTap.updateToolbarFrame(barWindow?.frame)
     for layer in surfaces {
       layer.view.kind = kind
     }
@@ -785,7 +1188,9 @@ private final class Surface {
     guard prewarmingContours == nil else { return }
     let pid = getpid()
     let maxLevel = NSWindow.Level.mainMenu.rawValue
-    prewarmingContours = Task { [weak self] in
+    prewarmingContours = Task(priority: .utility) { [weak self] in
+      // Let the initial hovered window measure without competing for WindowServer.
+      do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
       guard let list = try? await ScreenCaptureKit.SCShareableContent.excludingDesktopWindows(
         true, onScreenWindowsOnly: true), !Task.isCancelled, let self
       else { return }
@@ -795,23 +1200,30 @@ private final class Surface {
           && $0.frame.width > 10 && $0.frame.height > 10
       }
       for win in eligible { self.shareableWindows[win.windowID] = win }
-      let toMeasure = eligible.filter { win in
-        self.contours[win.windowID]?.size != win.frame.size
-      }
+      let toMeasure = Array(
+        eligible.filter { self.contours[$0.windowID]?.size != $0.frame.size }.prefix(12))
+      var nextIndex = 0
       await withTaskGroup(of: (CGWindowID, CGSize, WindowContour?).self) { group in
-        for win in toMeasure.prefix(12) {
-          group.addTask {
+        func addNext() {
+          guard nextIndex < toMeasure.count, !Task.isCancelled else { return }
+          let win = toMeasure[nextIndex]
+          nextIndex += 1
+          group.addTask(priority: .utility) {
             let contour = try? await WindowContour.measure(window: win)
             return (win.windowID, win.frame.size, contour)
           }
         }
+        // Limit concurrent screenshots so WindowServer stays responsive to cursor motion.
+        for _ in 0..<min(2, toMeasure.count) { addNext() }
         for await (id, size, contour) in group {
           guard !Task.isCancelled else { break }
-          guard let contour else { continue }
-          self.contours[id] = (size, contour)
-          if let hovered = self.hoveredWindow, hovered.id == id, hovered.frame.size == size {
-            self.showWindow(hovered, contour: contour)
+          if let contour {
+            self.contours[id] = (size, contour)
+            if let hovered = self.hoveredWindow, hovered.id == id, hovered.frame.size == size {
+              self.showWindow(hovered, contour: contour)
+            }
           }
+          addNext()
         }
       }
     }
@@ -876,14 +1288,19 @@ private final class Surface {
     releaseSelectionKeys()
     selectionShortcut = nil
     stopWindowTracking()
+    for obs in toolbarObservers { NotificationCenter.default.removeObserver(obs) }
+    toolbarObservers.removeAll()
     barWindow?.orderOut(nil)
     barWindow = nil
     bar = nil
     surfaces.forEach {
       $0.view.glass?.stop()
+      $0.cursorPanel.hide()
+      $0.cursorPanel.orderOut(nil)
       $0.panel.orderOut(nil)
     }
     surfaces.removeAll()
+    pointerTap.syncGeometry()
     current = nil
     NSCursor.arrow.set()
   }
